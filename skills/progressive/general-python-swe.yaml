@@ -1,0 +1,117 @@
+# General repository-agnostic progressive skill tree for Python SWE repositories.
+# Leaf operation text is served only after that node is expanded.
+schema: 1
+id: general-python-swe
+root: l0-python-swe-contract
+nodes:
+  l0-python-swe-contract:
+    level: 0
+    kind: contract
+    title: Python 仓库修复与回归验证总契约
+    summary: 在改动代码前，先运行 rsi-tree show 查看可用的环境探针、问题域路由与已记录经验，仅按需展开相关分支；若无匹配分支，使用 rsi-tree other 自主探索。
+    body: |
+      NODE_BODY l0-python-swe-contract
+      行为契约：通用 Python 仓库缺陷修复与边界契约维护。
+      不要在未检查仓库实际状态前假定行为或猜测未展开叶子的正文。
+      先运行 rsi-tree show 查看当前节点下的环境检查探针（check）、问题域路由（route）与直连经验叶（skill），按相关性展开对应子节点。
+      若观察结果无法归类、或当前任务涉及树中尚未建模的子系统与边缘条件，请停在当前层、使用 rsi-tree back 换枝，或使用 rsi-tree other 进入树外探索。
+    children:
+      - l1-package-layout-probe
+      - l1-test-harness-probe
+  l1-package-layout-probe:
+    level: 1
+    kind: check
+    node_role: infra_probe
+    title: 只读检查仓库源码包布局（src 隔离布局 vs 根目录布局）
+    summary: 执行只读 Python 探针判断仓库是否采用 src/ 隔离包布局，按输出展开对应分支。
+    body: |
+      NODE_BODY l1-package-layout-probe
+      判别检查：执行下面的 check_command 一次，只读检查当前仓库源码包组织方式，不修改任何文件。
+      不要改写命令。
+      layout=src_package -> src-package
+      layout=root_package -> root-package
+      输出无法唯一归类时，使用 rsi-tree back 换枝或 rsi-tree other 探索。
+    check_command: |
+      python -B -c 'import pathlib; print("layout=src_package" if pathlib.Path("src").is_dir() else "layout=root_package")'
+    outcomes:
+      - observation: src-package
+        child: l2-src-layout-slot
+        match: '(?m)^layout=src_package\s*$'
+      - observation: root-package
+        child: l2-root-layout-slot
+        match: '(?m)^layout=root_package\s*$'
+    children:
+      - l2-src-layout-slot
+      - l2-root-layout-slot
+  l2-src-layout-slot:
+    level: 2
+    kind: skill
+    title: src 隔离包布局定位与核验
+    summary: 仓库采用 src/ 布局时，确保定位和导入的是工作区 src/ 下的真实实现而非环境残留包。
+    premise: 探针返回 layout=src_package，源码实现位于 src/ 目录下。
+    operation: |
+      NODE_BODY l2-src-layout-slot
+      在 src/ 目录下定位目标模块与调用链，运行局部 pytest 或只读 Python 检查时确认导入路径指向工作区 src/，避免误改或误测外部已安装副本。
+      修改实现时保持相邻公共接口兼容，并补充覆盖本次边界条件的针对性回归测试。
+    verification: |
+      运行目标模块对应的 pytest 用例，确认修改在工作区 src/ 代码上通过且无无关文件改动。
+  l2-root-layout-slot:
+    level: 2
+    kind: skill
+    title: 根目录包布局定位与核验
+    summary: 仓库采用根目录包布局时，直接从顶层包定位实现与对应测试目录。
+    premise: 探针返回 layout=root_package，源码包直接位于仓库根目录。
+    operation: |
+      NODE_BODY l2-root-layout-slot
+      从仓库根目录顶层包定位目标模块与调用链，排查边界条件并在修改后同步核对调用方假设。
+      补充覆盖本次边界条件的回归测试。
+    verification: |
+      运行相关 pytest 用例，确认目标缺陷已消除且既有测试保持通过。
+  l1-test-harness-probe:
+    level: 1
+    kind: check
+    node_role: infra_probe
+    title: 只读检查仓库测试配置入口
+    summary: 执行只读 Python 探针判断仓库是否存在标准测试配置文件，按输出展开对应分支。
+    body: |
+      NODE_BODY l1-test-harness-probe
+      判别检查：执行下面的 check_command 一次，只读检查仓库测试配置入口，不修改任何文件。
+      不要改写命令。
+      harness=configured -> configured-harness
+      harness=minimal -> minimal-harness
+      输出无法唯一归类时，使用 rsi-tree back 换枝或 rsi-tree other 探索。
+    check_command: |
+      python -B -c 'import pathlib; print("harness=configured" if any(pathlib.Path(p).is_file() for p in ("pytest.ini", "pyproject.toml", "setup.cfg")) else "harness=minimal")'
+    outcomes:
+      - observation: configured-harness
+        child: l2-configured-harness-slot
+        match: '(?m)^harness=configured\s*$'
+      - observation: minimal-harness
+        child: l2-minimal-harness-slot
+        match: '(?m)^harness=minimal\s*$'
+    children:
+      - l2-configured-harness-slot
+      - l2-minimal-harness-slot
+  l2-configured-harness-slot:
+    level: 2
+    kind: skill
+    title: 遵循仓库测试配置做最小复现与回归
+    summary: 仓库存在 pytest/pyproject/setup 配置时，沿用项目测试约定快速定位并验证。
+    premise: 探针返回 harness=configured，仓库包含显式测试配置文件。
+    operation: |
+      NODE_BODY l2-configured-harness-slot
+      先复用项目既有测试夹具与最小定向 pytest 命令复现问题，再修改对应生产代码，避免引入与项目测试配置冲突的临时改动。
+      提交前复跑受影响模块的相关测试套件以防回归。
+    verification: |
+      使用项目原生 pytest 命令运行新增及相邻回归测试，确认全部通过且 git diff 干净聚焦。
+  l2-minimal-harness-slot:
+    level: 2
+    kind: skill
+    title: 无显式配置下的直接单测复现与回归
+    summary: 仓库无显式测试配置时，直接对目标模块与测试文件运行定向验证。
+    premise: 探针返回 harness=minimal，未发现标准测试配置文件。
+    operation: |
+      NODE_BODY l2-minimal-harness-slot
+      直接定位目标模块与对应测试文件，构造最小可复现用例验证缺陷根因，修复后补齐边界断言。
+    verification: |
+      定向运行受影响测试文件，确认新旧用例全部通过。

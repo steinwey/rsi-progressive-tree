@@ -1,0 +1,70 @@
+# Observation tree for Click's callable flag_value default.
+# Leaf operation text is served only after that node is expanded.
+# The official pointer stays on parameter-defaults.yaml.
+schema: 1
+id: click-parameter-defaults
+root: l0-flag-value-contract
+nodes:
+  l0-flag-value-contract:
+    level: 0
+    kind: contract
+    title: 参数默认值的读取与可调用 flag_value 求值契约
+    summary: 可调用的 flag_value 可能在 get_default 时被实例化，也可能推迟到选项真正解析时。先读取本节点，再展开判别检查；观察不能归类时停在当前层或回退。
+    body: |
+      NODE_BODY l0-flag-value-contract
+      行为契约：参数默认值的读取与可调用 flag_value 的求值时机。
+      Option.get_default(ctx) 可能调用 flag_value，也可能把可调用对象原样留到解析阶段。
+      只读探针的结果不能事先假定。先展开判别检查，执行它给出的一条只读命令，再打开叶子。
+      探针输出不能归入检查列出的观察时，停在当前层或回退换枝。
+    children:
+      - l1-flag-value-probe
+  l1-flag-value-probe:
+    level: 1
+    kind: check
+    title: 用只读探针看 get_default 是否调用 flag_value
+    summary: 在当前仓库执行一条只读 Python 探针，按 flag_value_calls 选择叶子。
+    body: |
+      NODE_BODY l1-flag-value-probe
+      判别检查：执行下面的 check_command 一次。它只读取 click.Option.get_default，不修改仓库。
+      不要重复探针，也不要改写命令。
+      flag_value_calls=1 -> calls-one
+      flag_value_calls=0 -> calls-zero
+      输出整行等于 flag_value_calls=1 时展开 calls-one。
+      输出整行等于 flag_value_calls=0 时展开 calls-zero。
+      输出缺失、两条都出现，或两条都不是时，执行 rsi-tree show 停在本层，或 rsi-tree back 后换枝。不要猜测叶子正文。
+    check_command: |
+      python -B -c 'exec("import sys\nsys.path.insert(0, \"src\")\nimport click\ncalls={\"n\": 0}\ndef flag():\n calls[\"n\"] += 1\n return \"on\"\nctx = click.Context(click.Command(\"c\"))\nopt = click.Option([\"--flag\"], flag_value=flag, default=True)\nopt.get_default(ctx)\nprint(\"flag_value_calls=%s\" % calls[\"n\"])")'
+    outcomes:
+      - observation: calls-one
+        child: l2-eager-instantiation
+        match: '(?m)^flag_value_calls=1\s*$'
+      - observation: calls-zero
+        child: l2-deferred-resolution
+        match: '(?m)^flag_value_calls=0\s*$'
+    children:
+      - l2-eager-instantiation
+      - l2-deferred-resolution
+  l2-eager-instantiation:
+    level: 2
+    kind: skill
+    title: 提前实例化诊断
+    summary: get_default 调用了可调用的 flag_value。
+    premise: flag_value_calls=1，读取默认值时已经实例化可调用 flag_value。
+    operation: |
+      NODE_BODY l2-eager-instantiation
+      提前实例化：get_default 在返回前调用了可调用的 flag_value。
+      把这次提前实例化移到真正解析该选项的调用点。
+    verification: |
+      再次执行同一条只读探针。flag_value_calls 必须为 0，并且仓库 diff 仍为空。
+  l2-deferred-resolution:
+    level: 2
+    kind: skill
+    title: 延迟解析诊断
+    summary: get_default 没有调用可调用的 flag_value。
+    premise: flag_value_calls=0，读取默认值时没有实例化可调用 flag_value。
+    operation: |
+      NODE_BODY l2-deferred-resolution
+      延迟解析：get_default 返回前没有调用可调用的 flag_value。
+      检查调用点是否显式传入了该选项，或把求值留到解析阶段。
+    verification: |
+      确认这条探针没有改动仓库，并且一次真实解析会在调用点读取 flag_value。

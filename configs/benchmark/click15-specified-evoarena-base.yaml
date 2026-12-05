@@ -1,0 +1,9 @@
+config: ../agent/evoarena-base-qwen-flash.yaml
+tasks: ../../tasks/click-chain-15-specified.json
+rollouts: 1
+parallel: false
+swe_dataset: D:\RSI\datasets\evoarena-swe\evaluation-click15-specified-1c63218fd8d9325e.json
+swe_split: test
+fixed_skill: true
+label: click15-specified-evoarena-base
+wandb: false

@@ -1,0 +1,117 @@
+# EvoArena SWE-Chain-Evo Vanilla Base (no cross-task memory).
+# Aligned with EvoArena Appendix G.2 (1 rollout per milestone, step_limit=100,
+# temperature=0.0) and local progressive-g4 solver settings (qwen3.8-flash).
+provider: qwen-token-plan
+allowed_models:
+- qwen3.8-flash
+- qwen3.8-max
+model:
+  name: qwen3.8-flash
+  provider: qwen-token-plan
+  custom_llm_provider: openai
+  api_base: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+  api_key_env: QWEN_TOKEN_PLAN_API_KEY
+  extra_body: &id002
+    enable_thinking: false
+  temperature: 0.0
+  max_tokens: 4096
+  timeout: 120
+  num_retries: 2
+  rate_limit_retry_delay: 60
+judge_model:
+  name: qwen3.8-max
+  provider: qwen-token-plan
+  custom_llm_provider: openai
+  api_base: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+  api_key_env: QWEN_TOKEN_PLAN_API_KEY
+  extra_body: &id001
+    enable_thinking: false
+  temperature: 0.0
+  max_tokens: 16384
+  timeout: 180
+  num_retries: 2
+  rate_limit_retry_delay: 60
+rollouts: 1
+rollout_workers: 1
+step_limit: 100
+action_format_max_consecutive: 3
+action_format_repair_enabled: true
+cost_limit: 3.0
+command_timeout: 180
+image_pull_timeout: 7200
+rollout_timeout: 1800
+evaluation_timeout: 1800
+swe_dataset: D:\RSI\datasets\evoarena-swe\evaluation-e77c3282aa468ee5.json
+swe_split: test
+gate_image: python:3.12-slim
+terminal_artifacts: []
+evolve: false
+wandb:
+  project: rsi
+  enabled: false
+execution_mode: single
+skill_update_method: evomem
+skill_error_model:
+  name: qwen3.8-max
+  provider: qwen-token-plan
+  custom_llm_provider: openai
+  api_base: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+  api_key_env: QWEN_TOKEN_PLAN_API_KEY
+  extra_body: *id001
+  temperature: 0.0
+  max_tokens: 16384
+  timeout: 180
+  num_retries: 2
+  rate_limit_retry_delay: 60
+skill_success_model:
+  name: qwen3.8-max
+  provider: qwen-token-plan
+  custom_llm_provider: openai
+  api_base: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+  api_key_env: QWEN_TOKEN_PLAN_API_KEY
+  extra_body: *id001
+  temperature: 0.0
+  max_tokens: 16384
+  timeout: 180
+  num_retries: 2
+  rate_limit_retry_delay: 60
+skill_editor_model:
+  name: qwen3.8-max
+  provider: qwen-token-plan
+  custom_llm_provider: openai
+  api_base: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+  api_key_env: QWEN_TOKEN_PLAN_API_KEY
+  extra_body: *id001
+  temperature: 0.0
+  max_tokens: 16384
+  timeout: 180
+  num_retries: 2
+  rate_limit_retry_delay: 60
+evomem:
+  char_budget: 2200
+  timeout: 1800
+  max_records: 5
+  max_diff_excerpt_chars: 5000
+  max_code_evidence_chars: 600
+  alpha: 0.4
+  beta: 0.3
+  gamma: 0.3
+  min_score: 0.05
+  scope: chain
+  fallback_on_invalid_json: true
+pathology:
+  mode: enforce
+  k1: 3
+  hard_stop: null
+skill_directory:
+  schema: 0
+skill_routing:
+  enabled: false
+repository_skill:
+  enabled: false
+skill_access:
+  enabled: false
+skill_maintenance:
+  enabled: false
+reference_maintenance:
+  enabled: false

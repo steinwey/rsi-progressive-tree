@@ -1,0 +1,10 @@
+config: ../agent/click15-retest-lognormal.yaml
+tasks: ../../tasks/click-chain-15.json
+rollouts: 1
+parallel: false
+swe_dataset: D:\RSI\datasets\evoarena-swe\evaluation-e77c3282aa468ee5.json
+swe_split: test
+fixed_skill: true
+initial_skill: D:\RSI-core-skill-routing\runs\20261113-233842__sqlfluff10-from-click-7c__swe-evo-evolve__deepseek-v4.1-flash__10tasks__v-59b5e8f5\repository-skills\sqlfluff-sqlfluff-b241f1ae50d2\store\versions\be2bdfc8524b6ebf
+label: click15-retest-be2b-lognormal
+wandb: false

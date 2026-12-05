@@ -1,0 +1,62 @@
+# Hand-written skill tree for one solver route.
+# Leaf operation text is served only after that node is expanded.
+schema: 1
+id: parameter-defaults
+root: l0-default-evaluation
+nodes:
+  l0-default-evaluation:
+    level: 0
+    kind: contract
+    title: 参数默认值的读取与求值
+    summary: 参数默认值可能在定义可调用对象时被读取，也可能只在调用省略该参数时求值。先读取本节点，再展开判别检查；观察不确定时停在当前层或回退。
+    body: |
+      NODE_BODY l0-default-evaluation
+      行为契约：参数默认值的读取与求值。
+      默认值表达式可能在构造可调用对象时求值，也可能推迟到调用省略该参数时。
+      只读查询的结果不能事先假定。先展开判别检查，比较调用计数之后再打开叶子。
+      观察缺计数、不可读，或两种比较都不成立时，停在当前层或回退换枝。
+    children:
+      - l1-call-count-probe
+  l1-call-count-probe:
+    level: 1
+    kind: check
+    title: 记录调用计数，执行一次只读查询，再比较计数
+    summary: 记录调用计数，执行一次只读查询，再比较计数，然后才选择叶子。
+    body: |
+      NODE_BODY l1-call-count-probe
+      判别检查：记录调用计数，执行一次只读查询，再比较计数。
+      先执行 counter_command，再执行一次 query_command，然后再执行 counter_command。
+      不要重复只读查询。第二次 call_count 大于第一次时展开 count_increased。
+      两次 call_count 相等时展开 count_unchanged。
+      查询结果含 unreadable、计数缺失，或大小关系两者都不是时，执行 rsi-tree show 停在本层，或 rsi-tree back 后换枝。不要猜测叶子正文。
+    counter_command: probe-counter
+    query_command: probe-query
+    count_increased: l2-eager-evaluation
+    count_unchanged: l2-call-site-binding
+    children:
+      - l2-eager-evaluation
+      - l2-call-site-binding
+  l2-eager-evaluation:
+    level: 2
+    kind: skill
+    title: 定位提前求值
+    summary: 只读查询使调用计数增加时，默认值在查询返回前已经被求值。
+    premise: 只读查询之后的调用计数严格大于查询之前。
+    operation: |
+      NODE_BODY l2-eager-evaluation
+      定位提前求值：默认值表达式在只读查询返回之前就已经执行。
+      把这次提前执行的默认值读取移到省略该参数的调用上。
+    verification: |
+      重复一次计数、只读查询、再计数。第二次计数必须与第一次相同。
+  l2-call-site-binding:
+    level: 2
+    kind: skill
+    title: 定位调用点显式绑定
+    summary: 只读查询没有改变调用计数时，这次查询没有求值默认值。
+    premise: 只读查询前后的调用计数相同。
+    operation: |
+      NODE_BODY l2-call-site-binding
+      定位调用点显式绑定：这次只读查询没有执行默认值表达式。
+      检查调用点是否显式传入了该参数，或在查询前用别的绑定替换了默认值。
+    verification: |
+      确认这次查询是只读的，并且一次省略该参数的直接调用会改变计数。

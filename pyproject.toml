@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rsi-core-agent"
+version = "0.2.0"
+description = "Continual external skill and memory evolution framework for frozen-weight coding agents (Progressive Disclosure Tree, Trace2Skill, ReasoningBank, MaTTS, EvoMem)"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = ["pyyaml", "jinja2", "python-dotenv", "platformdirs", "rich", "litellm>=1.75.5", "datasets", "openai", "tqdm"]
+
+[project.optional-dependencies]
+routing = ["tiktoken==0.14.0", "tokenizers==0.23.3"]
+
+[project.scripts]
+rsi = "rsi.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["rsi*"]

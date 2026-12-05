@@ -1,0 +1,148 @@
+# Stage 1 / G4: Zero-GT Online Progressive Tree WITH H0 synthesis.
+# Architecture: qwen3.8-flash solver + qwen3.8-max proxy judge / updater.
+# Protocol: Physical Update-Before-Score (zero hidden test leakage; grades only rollout-4 after update).
+provider: qwen-token-plan
+allowed_models:
+- qwen3.8-flash
+- qwen3.8-max
+model:
+  name: qwen3.8-flash
+  provider: qwen-token-plan
+  custom_llm_provider: openai
+  api_base: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+  api_key_env: QWEN_TOKEN_PLAN_API_KEY
+  extra_body: &solver_extra
+    enable_thinking: false
+  temperature: 0.7
+  max_tokens: 4096
+  timeout: 120
+  num_retries: 2
+  rate_limit_retry_delay: 60
+judge_model:
+  name: qwen3.8-max
+  provider: qwen-token-plan
+  custom_llm_provider: openai
+  api_base: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+  api_key_env: QWEN_TOKEN_PLAN_API_KEY
+  extra_body: &max_extra
+    enable_thinking: false
+  temperature: 0.0
+  max_tokens: 16384
+  timeout: 180
+  num_retries: 2
+  rate_limit_retry_delay: 60
+rollouts: 5
+rollout_workers: 5
+step_limit: 100
+action_format_max_consecutive: 3
+action_format_repair_enabled: true
+cost_limit: 3.0
+command_timeout: 180
+image_pull_timeout: 7200
+rollout_timeout: 1800
+evaluation_timeout: 1800
+swe_dataset: Aiden0526/SWE-Chain-Evo
+swe_split: test
+gate_image: python:3.12-slim
+terminal_artifacts: []
+evolve: true
+wandb:
+  project: rsi
+  enabled: false
+execution_mode: parallel
+skill_update_method: trace2skill
+skill_error_model:
+  name: qwen3.8-max
+  provider: qwen-token-plan
+  custom_llm_provider: openai
+  api_base: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+  api_key_env: QWEN_TOKEN_PLAN_API_KEY
+  extra_body: *max_extra
+  temperature: 0.0
+  max_tokens: 16384
+  timeout: 180
+  num_retries: 2
+  rate_limit_retry_delay: 60
+skill_success_model:
+  name: qwen3.8-max
+  provider: qwen-token-plan
+  custom_llm_provider: openai
+  api_base: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+  api_key_env: QWEN_TOKEN_PLAN_API_KEY
+  extra_body: *max_extra
+  temperature: 0.0
+  max_tokens: 16384
+  timeout: 180
+  num_retries: 2
+  rate_limit_retry_delay: 60
+skill_editor_model:
+  name: qwen3.8-max
+  provider: qwen-token-plan
+  custom_llm_provider: openai
+  api_base: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+  api_key_env: QWEN_TOKEN_PLAN_API_KEY
+  extra_body: *max_extra
+  temperature: 0.0
+  max_tokens: 16384
+  timeout: 180
+  num_retries: 2
+  rate_limit_retry_delay: 60
+trace2skill:
+  analysis_max_turns: 8
+  timeout: 1800
+  max_workers: 2
+  merge_batch_size: 5
+  max_merge_levels: 3
+reasoningbank:
+  timeout: 1800
+  max_repair_rounds: 3
+skill_routing:
+  enabled: false
+repository_skill:
+  enabled: false
+pathology:
+  mode: enforce
+  k1: 3
+  hard_stop: null
+skill_access:
+  enabled: false
+skill_maintenance:
+  enabled: false
+reference_maintenance:
+  enabled: false
+skill_directory:
+  schema: 1
+expansion:
+  mode: "off"
+  asymmetric: "B"
+  max_diverge_turns: 48
+  allow_same_file: true
+  max_retests: 1
+  max_variants_per_task: 1
+online_zero_gt:
+  enabled: true
+  submission_policy: proxy_best
+  post_update_grade_all: true
+  min_confidence: high
+  contrast_to_tree: true
+  max_evidence_chars: 18000
+progressive_tree:
+  enabled: true
+  tree: skills/progressive/general-python-swe.yaml
+  open_root_expansion: false
+  success_to_tree: true
+  failure_pipeline: trace2skill_first
+  max_failure_rollouts: null
+  routes:
+    enabled: true
+    min_group: 2
+    max_root_leaves: 8
+    max_route_leaves: 12
+  allocation: complementary_synth
+  synth_h0:
+    enabled: true
+    mode: judge_critique
+    model: judge
+    max_chars: 4800
+  prediction:
+    enabled: false

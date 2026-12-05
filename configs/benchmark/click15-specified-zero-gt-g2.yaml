@@ -1,0 +1,9 @@
+config: ../agent/zero-gt-pt-frozen-h0.yaml
+tasks: ../../tasks/click-chain-15-specified.json
+rollouts: 5
+parallel: true
+swe_dataset: D:\RSI\datasets\evoarena-swe\evaluation-click15-specified-1c63218fd8d9325e.json
+swe_split: test
+fixed_skill: true
+label: click15-specified-zero-gt-g2
+wandb: false

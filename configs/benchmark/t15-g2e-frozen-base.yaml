@@ -1,0 +1,9 @@
+config: ../agent/t15-g2e-frozen.yaml
+tasks: ../../tasks/click-chain-15.json
+rollouts: 1
+parallel: false
+swe_dataset: D:\RSI\datasets\evoarena-swe\evaluation-e77c3282aa468ee5.json
+swe_split: test
+fixed_skill: true
+initial_skill: D:\RSI-core-skill-routing\runs\20261110-224917__click15-failures-except-__swe-fixed__deepseek-v4.1-flash__8tasks__v-19d7d391\initial-skill\versions\4eabfc7f0ae9ebe3
+wandb: false

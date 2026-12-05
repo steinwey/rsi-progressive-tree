@@ -1,0 +1,10 @@
+config: ../agent/sqlfluff10-repo-skill-train.yaml
+tasks: ../../tasks/sqlfluff-chain-10.json
+rollouts: 5
+parallel: true
+swe_dataset: D:\RSI\datasets\evoarena-swe\evaluation-e77c3282aa468ee5.json
+swe_split: test
+fixed_skill: false
+initial_skill: D:\RSI-core-skill-routing\runs\20261112-231319__t15-g2e__swe-evolve__deepseek-v4.1-flash__15tasks__v-06504442\repository-skills\pallets-click-4db6a8e1248f\store\versions\7cfc456e484a85ff
+label: sqlfluff10-from-click-7cfc
+wandb: false

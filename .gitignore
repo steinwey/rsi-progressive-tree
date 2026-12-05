@@ -1,0 +1,27 @@
+.venv/
+.venv-wsl/
+.venv-py314/
+.tools/
+.test-deps/
+.pytest_cache/
+*.log
+__pycache__/
+*.pyc
+*.egg-info/
+.DS_Store
+Thumbs.db
+runs/
+.env
+.env.*
+!.env.example
+.cache/
+datasets/
+_work/
+output/
+tmp/
+codex_chat.md
+
+# Generated manifests contain paths to local EvoArena grading metadata.
+tasks/evoarena-*.json
+tasks/splits/
+tasks/streams/

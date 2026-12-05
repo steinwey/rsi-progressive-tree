@@ -1,0 +1,9 @@
+config: ../agent/click15-deepseek-repo-skill-train.yaml
+tasks: ../../tasks/click-chain-15.json
+rollouts: 5
+parallel: true
+swe_dataset: D:\RSI\datasets\evoarena-swe\evaluation-e77c3282aa468ee5.json
+swe_split: test
+fixed_skill: false
+label: t15-g2e
+wandb: false
