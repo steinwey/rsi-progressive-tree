@@ -85,7 +85,7 @@ def load_tasks(path, config):
             task["path"] = str(location.resolve())
             parsed = Task(location)
             task["prompt"] = parsed.instruction
-            task["timeout"] = parsed.config.agent.timeout_sec or config["rollout_timeout"]
+            task["timeout"] = parsed.config.agent.timeout_sec or config.get("rollout_timeout")
         else:
             raise ValueError("benchmark must be swe, swe-evo, debug or terminal")
     return tasks

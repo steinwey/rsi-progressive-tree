@@ -13,6 +13,15 @@ DEFAULTS = {
 }
 
 
+def skill_refine_settings(raw: dict) -> dict:
+    if not isinstance(raw, dict) or raw.keys() - {'enabled', 'use_tree_context', 'use_expansion_hint'}:
+        raise ValueError('Invalid progressive_tree.self_refine configuration')
+    result = {'enabled': False, 'use_tree_context': True} | raw
+    if any(type(value) is not bool for value in result.values()):
+        raise ValueError('progressive_tree.self_refine flags must be booleans')
+    return result
+
+
 def expansion_settings(config: dict | None) -> dict:
     """Validate optional `expansion` config block; defaults to `mode='off'`."""
     raw = (config or {}).get('expansion')

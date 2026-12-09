@@ -277,6 +277,15 @@ def _item_complete() -> dict:
 
 
 class MattsConfigTests(unittest.TestCase):
+    def test_deepseek_1017_matts_solver_keeps_max_judge_and_extractor(self):
+        cfg = load_config(ROOT / 'configs/agent/aligned-matts-deepseek-v41-flash-1017.yaml')
+        self.assertEqual(cfg['model']['name'], 'deepseek-v4.1-flash-1017')
+        self.assertFalse(cfg['model']['extra_body']['enable_thinking'])
+        self.assertEqual(cfg['model']['temperature'], 0.7)
+        self.assertEqual((cfg['rollouts'], cfg['rollout_workers']), (5, 5))
+        for role in ('judge_model', 'skill_editor_model', 'skill_success_model', 'skill_error_model'):
+            self.assertEqual(cfg[role]['name'], 'qwen3.8-max')
+
     def test_agent_config_encodes_the_zero_gt_matts_protocol(self):
         config = load_config(ROOT / 'configs/agent/zero-gt-matts.yaml')
         self.assertEqual(config['skill_update_method'], 'matts')

@@ -103,18 +103,145 @@ def dsml_bash_action(text):
     return ('command', command, (param['start'], param['body_end']))
 
 
+_TOOL_XML_RE = re.compile(r'</?(?:tool_call|function|parameter|invoke)(?:[\s=>]|$)')
+_HEREDOC_START_RE = re.compile(r'<<-?\s*[\'"]?([A-Za-z_][A-Za-z0-9_]*)[\'"]?')
+_FENCED_BLOCK_RE = re.compile(r'```([^\n`]*)\n(.*?)\n```', re.DOTALL)
+_SHELL_LANGS = frozenset({'', 'bash', 'sh', 'shell'})
+_TRAILING_XML_CLOSE_LINE_RE = re.compile(r'\r?\n\s*</(?:parameter|function|tool_call|invoke)>\s*$')
+_TRAILING_XML_CLOSE_INLINE_RE = re.compile(r'[ \t]+</(?:parameter|function|tool_call|invoke)>\s*$')
+_XML_BASH_OPEN_RE = re.compile(
+    r'(?:<tool_call>\s*)?'
+    r'(?:<(?:function|invoke|parameter)(?:\s*=\s*bash|\s+name\s*=\s*["\']bash["\'])\s*>\s*)?'
+    r'(?:<parameter\s*=\s*command\s*>|<parameter\s+name\s*=\s*["\']command["\']\s*>)',
+    re.DOTALL,
+)
+_XML_PARAM_CLOSE_RE = re.compile(r'</(?:parameter|function|invoke|tool_call)>')
+
+
+def _heredocs_closed(script):
+    """Return False if script opens a heredoc whose terminator line is missing."""
+    lines = script.splitlines()
+    for idx, line in enumerate(lines):
+        for match in _HEREDOC_START_RE.finditer(line):
+            delim = match.group(1)
+            if not any(later.strip() == delim for later in lines[idx + 1:]):
+                return False
+    return True
+
+
+def _strip_closed_non_shell_blocks(text):
+    """Remove complete non-shell illustrative code blocks (e.g. ```python in THOUGHT:)."""
+    out = []
+    pos = 0
+    for match in _FENCED_BLOCK_RE.finditer(text):
+        lang = match.group(1).strip().lower()
+        if lang not in _SHELL_LANGS:
+            out.append(text[pos:match.start()])
+            pos = match.end()
+    out.append(text[pos:])
+    return ''.join(out)
+
+
+def strip_inner_trailing_xml(cmd):
+    """Strip bare closing XML tool-wrapper tags leaked at the very end inside a bash block.
+
+    Preserves legitimate shell commands that contain XML tags inside quoted strings
+    (e.g. `printf '%s' '<tool_call>data</tool_call>'`).
+    """
+    cleaned = cmd.replace('\r\n', '\n').rstrip()
+    changed = False
+    while True:
+        m_line = _TRAILING_XML_CLOSE_LINE_RE.search(cleaned)
+        if m_line:
+            candidate = cleaned[:m_line.start()].rstrip()
+            if candidate and _heredocs_closed(candidate):
+                cleaned = candidate
+                changed = True
+                continue
+        m_inline = _TRAILING_XML_CLOSE_INLINE_RE.search(cleaned)
+        if m_inline and not re.search(r'<(?:parameter|function|tool_call|invoke)(?:[\s=>])', cleaned[:m_inline.start()]):
+            candidate = cleaned[:m_inline.start()].rstrip()
+            if candidate and _heredocs_closed(candidate):
+                cleaned = candidate
+                changed = True
+                continue
+        break
+    return (cleaned, changed)
+
+
+def xml_tool_bash_action(text):
+    """Deterministically extract a single unambiguous XML-wrapped bash tool call.
+
+    Handles Qwen/Anthropic-style `<tool_call><function=bash><parameter=command>...</parameter>`
+    and `<tool_call><invoke name="bash"><parameter=command>...</parameter>` when there are no
+    markdown code fences competing with it.
+    """
+    if '```' in text:
+        return None
+    opens = list(_XML_BASH_OPEN_RE.finditer(text))
+    if len(opens) != 1:
+        return None
+    prefix = text[:opens[0].start()]
+    if _TOOL_XML_RE.search(prefix):
+        return None
+    rest = text[opens[0].end():]
+    close = _XML_PARAM_CLOSE_RE.search(rest)
+    if not close:
+        return None
+    script = rest[:close.start()].replace('\r\n', '\n').strip()
+    after = rest[close.end():]
+    # Reject if another invocation or extra parameter opens after this command.
+    if re.search(r'<(?:tool_call|function|invoke|parameter)(?:[\s=>])', after):
+        return None
+    if not script or _TOOL_XML_RE.search(script) or not _heredocs_closed(script):
+        return None
+    return script
+
+
 def original_command(text):
-    """Conservatively identify a fenced command; strip only trailing protocol wrappers."""
+    """Conservatively identify a fenced or XML-wrapped command; strip only trailing wrappers."""
+    xml_cmd = xml_tool_bash_action(text)
+    if xml_cmd is not None:
+        return xml_cmd
     starts = list(re.finditer(r'```(?:bash|sh|shell)\r?\n', text))
     if len(starts) != 1:
         return None
     body = text[starts[0].end():]
+    body = re.split(r'\r?\n\s*</?(?:tool_call|function|parameter|invoke)(?:[\s=>]|$)', body, maxsplit=1)[0]
     while True:
-        shortened = re.sub(r'\s*(?:```|</(?:tool_call|function|parameter)>)\s*$', '', body)
+        shortened = re.sub(r'\s*(?:```|</?(?:tool_call|function|parameter|invoke)[^>]*>)\s*$', '', body)
         if shortened == body:
             break
         body = shortened
     return body.replace('\r\n', '\n').strip() or None
+
+
+def strip_leaked_tool_tail(text, matches, shell_blocks):
+    """Deterministically recover a single bash command when XML tool markers only leak at the tail."""
+    if len(matches) == 1 and len(shell_blocks) == 1:
+        before = _strip_closed_non_shell_blocks(text[:matches[0].start()])
+        after = text[matches[0].end():]
+        if not _TOOL_XML_RE.search(before) and _TOOL_XML_RE.search(after) and '```' not in before and '```' not in after:
+            cmd, _ = strip_inner_trailing_xml(matches[0].group(1).strip())
+            if cmd:
+                return cmd
+        return None
+    if matches or shell_blocks:
+        return None
+    starts = list(re.finditer(r'```(?:bash|sh|shell)\r?\n', text))
+    if len(starts) != 1:
+        return None
+    before = _strip_closed_non_shell_blocks(text[:starts[0].start()])
+    if _TOOL_XML_RE.search(before) or '```' in before:
+        return None
+    tail = text[starts[0].end():]
+    leak = re.search(r'\r?\n\s*</?(?:tool_call|function|parameter|invoke)(?:[\s=>]|$)', tail)
+    if not leak:
+        return None
+    script, _ = strip_inner_trailing_xml(tail[:leak.start()].replace('\r\n', '\n').strip())
+    if not script or '```' in script or not _heredocs_closed(script):
+        return None
+    return script
 
 
 def validate_action_protocol(config):
@@ -129,9 +256,12 @@ def candidate_command(content):
     """The command a response would run, without raising on a format problem."""
     match = re.search(r'```bash\n(.*?)\n```', content or '', re.DOTALL)
     if match:
-        return match.group(1)
+        cleaned, _ = strip_inner_trailing_xml(match.group(1))
+        return cleaned
     result = dsml_bash_action(content or '')
-    return result[1] if result and result[0] == 'command' else None
+    if result and result[0] == 'command':
+        return result[1]
+    return xml_tool_bash_action(content or '')
 
 
 class GuardedAgent(DefaultAgent):
@@ -251,12 +381,19 @@ class GuardedAgent(DefaultAgent):
         text = response.get('content') or ''
         finish = getattr(self.model, 'last_finish_reason', None) if count_failure else finish
         matches = list(re.finditer(r'```bash\n(.*?)\n```', text, re.DOTALL))
-        blocks = re.findall(r'```[^\n]*\n.*?\n```', text, re.DOTALL)
+        all_blocks = list(_FENCED_BLOCK_RE.finditer(text))
+        shell_blocks = [b for b in all_blocks if b.group(1).strip().lower() in _SHELL_LANGS]
         outside = text
         for match in reversed(matches):
             outside = outside[:match.start()] + outside[match.end():]
+        # Closed non-shell illustrative blocks (e.g. ```python inside THOUGHT:) preceding the
+        # sole bash action block are prose context, not competing action blocks.
+        if len(matches) == 1 and len(shell_blocks) == 1:
+            before_clean = _strip_closed_non_shell_blocks(text[:matches[0].start()])
+            outside = before_clean + text[matches[0].end():]
         error = None
         chosen = None
+        repaired_deterministically = False
         dsml = dsml_bash_action(text)
         if finish == 'length':
             error = 'output_truncated'
@@ -271,18 +408,35 @@ class GuardedAgent(DefaultAgent):
                 error = 'incomplete_dsml'
             else:
                 chosen = command
-        elif len(matches) > 1 or len(blocks) > 1:
+        elif len(matches) > 1 or len(shell_blocks) > 1:
             error = 'multiple_action_blocks'
+        elif (recovered := strip_leaked_tool_tail(text, matches, shell_blocks)) is not None:
+            chosen = recovered
+            repaired_deterministically = True
+        elif not matches and not shell_blocks and (xml_cmd := xml_tool_bash_action(text)) is not None:
+            chosen = xml_cmd
+            repaired_deterministically = True
         elif re.search(r'</?(?:tool_call|function|parameter)(?:[\s=>]|$)', outside):
             error = 'mixed_tool_protocol'
         elif not matches:
             error = 'missing_or_unclosed_bash_block'
         elif '```' in outside:
             error = 'extra_unclosed_code_block'
-        elif not matches[0].group(1).strip():
-            error = 'empty_command'
+        else:
+            raw_cmd = matches[0].group(1).strip()
+            if not raw_cmd:
+                error = 'empty_command'
+            else:
+                cleaned_cmd, inner_changed = strip_inner_trailing_xml(raw_cmd)
+                if inner_changed:
+                    chosen = cleaned_cmd
+                    repaired_deterministically = True
+                if not cleaned_cmd:
+                    error = 'empty_command'
         event = {'model_call': self.model.n_calls, 'assistant_message': len(self.messages) - 1,
                  'finish_reason': finish, 'error_type': error, 'executed': False}
+        if repaired_deterministically:
+            event['repaired_deterministically'] = True
         if error:
             if count_failure:
                 self.format_total += 1

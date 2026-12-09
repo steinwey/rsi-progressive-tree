@@ -1,0 +1,86 @@
+schema: 1
+id: general-strategies
+root: g0-strategies
+nodes:
+  g0-strategies:
+    level: 0
+    kind: contract
+    title: 通用求解策略
+    summary: 按当前求解阶段和观察结果选择策略，随时可切换。
+    body: 策略只指导调查和验证，修改范围取决于当前任务及代码证据。
+    children: [g1-explore, g1-implement, g1-verify, g1-recover, g1-budget]
+  g1-explore:
+    level: 1
+    kind: route
+    title: 探索与定位
+    summary: 多个根因都能解释当前症状时
+    body: 找出不同假设预测结果不同的最小检查，优先执行只读检查。
+    children: [g2-explore]
+  g2-explore:
+    level: 2
+    kind: skill
+    title: 区分竞争假设
+    summary: 多个根因都能解释当前症状时
+    premise: 多个根因都能解释当前症状时
+    operation: 找出不同假设预测结果不同的最小检查，优先执行只读检查。
+    verification: 依据实际输出排除不成立的解释，必要时改换入口。
+  g1-implement:
+    level: 1
+    kind: route
+    title: 实现与兼容
+    summary: 修改公共 API 或共享依赖时
+    body: 对照既有调用者与目标行为，只修改被证据支持的路径。
+    children: [g2-implement]
+  g2-implement:
+    level: 2
+    kind: skill
+    title: 控制改动范围
+    summary: 修改公共 API 或共享依赖时
+    premise: 修改公共 API 或共享依赖时
+    operation: 对照既有调用者与目标行为，只修改被证据支持的路径。
+    verification: 检查已有调用方式和新增场景是否同时成立。
+  g1-verify:
+    level: 1
+    kind: route
+    title: 验证与回归
+    summary: 修改初始化或类型定义后
+    body: 先在新进程中加载模块并初始化最小对象，再运行相关测试。
+    children: [g2-verify]
+  g2-verify:
+    level: 2
+    kind: skill
+    title: 检查核心入口
+    summary: 修改初始化或类型定义后
+    premise: 修改初始化或类型定义后
+    operation: 先在新进程中加载模块并初始化最小对象，再运行相关测试。
+    verification: 确认运行时加载和行为检查均通过，语法检查不足以替代它们。
+  g1-recover:
+    level: 1
+    kind: route
+    title: 失败恢复
+    summary: 许多原先正常的测试同时失败时
+    body: 先检查共同的最早错误，找出引入该错误的最近改动。
+    children: [g2-recover]
+  g2-recover:
+    level: 2
+    kind: skill
+    title: 定位首个公共故障
+    summary: 许多原先正常的测试同时失败时
+    premise: 许多原先正常的测试同时失败时
+    operation: 先检查共同的最早错误，找出引入该错误的最近改动。
+    verification: 修复后复跑代表性失败用例，再检查原目标。
+  g1-budget:
+    level: 1
+    kind: route
+    title: 预算与收敛
+    summary: 接近预算上限时
+    body: 停止扩大改动范围，优先验证当前候选补丁，保留提交机会。
+    children: [g2-budget]
+  g2-budget:
+    level: 2
+    kind: skill
+    title: 保留验证窗口
+    summary: 接近预算上限时
+    premise: 接近预算上限时
+    operation: 停止扩大改动范围，优先验证当前候选补丁，保留提交机会。
+    verification: 确认最终改动经过检查，明确未验证的部分。

@@ -509,6 +509,156 @@ class EvoMemIntegrationTests(unittest.TestCase):
         self.assertIn('| Run | Method |', table)
         self.assertIn('evomem', table)
 
+    def test_aligned_evomem_v2_config_validates(self):
+        cfg = load_config(ROOT / 'configs/agent/aligned-evomem-v2.yaml')
+        self.assertEqual(cfg['skill_update_method'], 'evomem')
+        self.assertEqual(cfg['execution_mode'], 'single')
+        self.assertEqual(cfg['rollouts'], 1)
+        self.assertEqual(cfg['step_limit'], 150)
+        self.assertTrue(cfg['action_format_repair_enabled'])
+        self.assertEqual(cfg['action_format_max_consecutive'], 3)
+        self.assertEqual(cfg['model']['name'], 'qwen3.8-flash')
+        self.assertEqual(cfg['judge_model']['name'], 'qwen3.8-max')
+        self.assertEqual(cfg['rollout_timeout'], 0)
+        self.assertEqual(cfg['step_limit'], 150)
+
+    def test_evomem_live_budget_and_deterministic_xml_cleaning(self):
+        # Solver emits XML-wrapped bash tool calls and trailing </parameter> tags;
+        # GuardedAgent must clean them deterministically AND inject [Live budget],
+        # and EvoMem's trajectory parser must still capture edits & passing tests.
+        raw_replies = [
+            'I will patch lookup_default in src/click/core.py.\n'
+            '<tool_call><function=bash><parameter=command>sed -i "s/old/new/" src/click/core.py</parameter></function></tool_call>',
+            'Run targeted pytest check.\n```bash\npytest tests/test_defaults.py </parameter>\n```',
+            'Done.\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n```',
+        ]
+        executed_cmds: list[str] = []
+
+        class RecordingSingleBackend(SingleRouteBackend):
+            def execute(self, action, cwd=''):
+                cmd = action.get('command', '') if isinstance(action, dict) else str(action)
+                executed_cmds.append(cmd)
+                return super().execute(action, cwd=cwd)
+
+        base_models = EvoMemModels()
+
+        class XmlEvoMemModels:
+            def __call__(self, cfg):
+                if cfg['name'] != 'solver':
+                    return base_models(cfg)
+
+                class XmlSolver:
+                    def __init__(self):
+                        self.n_calls = 0
+                        self.cost = 0.0
+                        self.deadline = None
+                        self.stream_log = None
+                        self._idx = 0
+
+                    def query(self, messages):
+                        self.n_calls += 1
+                        self.seen_live_budget = '[Live budget]' in messages[-1]['content']
+                        base_models.requests.append(('solver', copy.deepcopy(cfg), copy.deepcopy(messages)))
+                        reply = raw_replies[min(self._idx, len(raw_replies) - 1)]
+                        self._idx += 1
+                        return {'content': reply}
+
+                    def get_template_vars(self):
+                        return {'model_name': cfg['name']}
+
+                    def stats(self):
+                        return {'calls': self.n_calls, 'input_tokens': 10 * self.n_calls, 'output_tokens': 5 * self.n_calls, 'cost_usd': 0.0}
+
+                return XmlSolver()
+
+        cfg = copy.deepcopy(self.config)
+        cfg['step_limit'] = 150
+        reports = run_experiment(
+            self.tasks[:1],
+            cfg,
+            self.output,
+            backend_factory=RecordingSingleBackend,
+            model_factory=XmlEvoMemModels(),
+        )
+        self.assertEqual(len(reports), 1)
+        # 1. Every solver turn received [Live budget] progress reminder
+        solver_reqs = [msgs for role, _, msgs in base_models.requests if role == 'solver']
+        self.assertEqual(len(solver_reqs), 3)
+        self.assertTrue(all('[Live budget]' in msgs[-1]['content'] for msgs in solver_reqs))
+        # 2. All executed commands are clean (zero XML wrapper leakage)
+        self.assertEqual(len(executed_cmds), 3)
+        self.assertTrue(all('<tool_call>' not in c and '</parameter>' not in c for c in executed_cmds))
+        # 3. action-protocol.jsonl recorded deterministic repairs with 0 LLM repair calls
+        ap_lines = [
+            json.loads(ln)
+            for ln in (self.output / 'evo-click-000' / 'rollout-0' / 'action-protocol.jsonl').read_text(encoding='utf-8').splitlines()
+            if ln.strip()
+        ]
+        self.assertGreaterEqual(sum(1 for e in ap_lines if e.get('repaired_deterministically')), 2)
+        self.assertEqual(sum(1 for e in ap_lines if e.get('stage') == 'llm_format_repair'), 0)
+        # 4. EvoMem parsed XML-repaired edit + pytest into a passing ValidationEpisode
+        traj = read_json(self.output / 'evo-click-000' / 'rollout-0' / 'trajectory.json')
+        tslice, episodes = evomem.parse_trajectory_evidence(traj['messages'], ['src/click/core.py'])
+        self.assertEqual(len(tslice.commands), 3)
+        self.assertEqual(len(episodes), 1)
+        self.assertEqual(episodes[0].status, 'passed')
+
+    def test_infer_test_status_ignores_live_budget_errors_wording(self):
+        obs = (
+            '2 passed in 0.05s\n\n'
+            '[Live budget] 10/150 calls remaining before this response | used: 140 solver + 0 format repairs | '
+            'time left: 600s. This response costs one call. '
+            'Focus only on blocking errors. Verify the final patch and reserve a call for submission.'
+        )
+        self.assertEqual(evomem._infer_test_status(obs), 'passed')
+
+    def test_rollout_timeout_zero_disables_wall_time_deadline(self):
+        seen_deadlines: list[object] = []
+        seen_prompts: list[str] = []
+        base_models = EvoMemModels()
+
+        class NoDeadlineModels:
+            def __call__(self, cfg):
+                if cfg['name'] != 'solver':
+                    return base_models(cfg)
+
+                class NoDeadlineSolver:
+                    def __init__(self):
+                        self.n_calls = 0
+                        self.cost = 0.0
+                        self.deadline = 'UNSET'
+                        self.stream_log = None
+
+                    def query(self, messages):
+                        self.n_calls += 1
+                        seen_deadlines.append(self.deadline)
+                        seen_prompts.append(messages[-1]['content'])
+                        if self.n_calls < 3:
+                            return {'content': '```bash\necho step\n```'}
+                        return {'content': '```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n```'}
+
+                    def get_template_vars(self):
+                        return {'model_name': cfg['name']}
+
+                    def stats(self):
+                        return {'calls': self.n_calls, 'input_tokens': 10 * self.n_calls, 'output_tokens': 5 * self.n_calls, 'cost_usd': 0.0}
+
+                return NoDeadlineSolver()
+
+        cfg = copy.deepcopy(self.config)
+        cfg['rollout_timeout'] = 0
+        cfg['step_limit'] = 150
+        reports = run_experiment(
+            self.tasks[:1],
+            cfg,
+            self.output,
+            backend_factory=SingleRouteBackend,
+            model_factory=NoDeadlineModels(),
+        )
+        self.assertEqual(len(reports), 1)
+        self.assertTrue(all(d is None for d in seen_deadlines))
+        self.assertTrue(all('[Live budget]' in p and 'time left:' not in p for p in seen_prompts))
+
 
 if __name__ == '__main__':
     unittest.main()

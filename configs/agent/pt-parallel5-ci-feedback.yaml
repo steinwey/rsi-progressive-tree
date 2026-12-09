@@ -127,6 +127,9 @@ progressive_tree:
   open_root_expansion: true
   success_to_tree: true
   failure_pipeline: trace2skill_first
+  self_refine:
+    enabled: true
+    use_tree_context: true
   max_failure_rollouts: null
   routes:
     enabled: true

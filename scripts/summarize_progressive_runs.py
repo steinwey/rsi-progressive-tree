@@ -18,7 +18,9 @@ _LEAF_DECISIONS = (
     'fallback_pass_leaf_accepted',
     'success_leaf_accepted',
 )
-_NOT_REJECTED = set(_LEAF_DECISIONS) | {'no_failure_evidence'}
+_NOT_REJECTED = set(_LEAF_DECISIONS) | {
+    'no_failure_evidence', 'origin_pass_leaf_merged', 'success_leaf_merged',
+}
 _PREDICTION_COUNTS = ('sealed_count', 'abstain_count', 'hit_count', 'expired_count')
 _VARIANT_COUNTS = (
     'stress_test_count',
@@ -84,7 +86,7 @@ def summarize_run(run_dir: Path) -> dict:
             rejected += 1
         success_leaf = update.get('success_tree_leaf')
         if (decision != 'success_leaf_accepted' and isinstance(success_leaf, dict)
-                and success_leaf.get('written') is True):
+                and success_leaf.get('written') is True and success_leaf.get('revised') is not True):
             decisions['success_leaf_accepted'] += 1
 
     pending = _read_json(run_dir / 'trees' / 'pending.json') or {}

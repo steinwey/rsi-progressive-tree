@@ -122,6 +122,8 @@ class SkillStore:
             self._verify(folder, files)
             return version
         stage = Path(tempfile.mkdtemp(prefix='.staging-', dir=versions))
+        if os.name != 'nt':
+            stage.chmod(0o755)
         try:
             for name, text in sorted(files.items()):
                 path = stage / name

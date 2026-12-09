@@ -30,7 +30,7 @@ from rsi.skills.proxy_judge import (
 from rsi.skills.directory import directory_schema, read_skill_directory
 from rsi.skills.maintenance import settings as maintenance_settings, maintain_candidate
 from rsi.skills import structural
-from rsi.skills import structural
+from rsi.skills import dual_tree, general_learning
 from rsi.core.common import digest
 from rsi.skills.routing import route as route_skill
 from rsi.skills.solver_route import routing_mode
@@ -77,6 +77,11 @@ def run_group(task, folder, skill, config, *, backend_factory=make_backend, mode
         and count == 5
     )
     started, pairs = time.monotonic(), []
+    tree_plan = None
+    if progressive_tree_enabled(config) and configured_allocation(config) in ('tree_planned', 'dual_tree'):
+        from rsi.skills.tree_planner import plan_routes
+        tree_plan = plan_routes(task, config, folder, model_factory)
+        progress(f"  {task['id']}: tree planner {tree_plan['status']}, four guided routes + one free")
     synth_h0_result = None
     peer_digest = None
     synth_h0_md = None
@@ -126,8 +131,13 @@ def run_group(task, folder, skill, config, *, backend_factory=make_backend, mode
         else:
             progress(f"  {task['id']}: generating {count} independent rollout(s), at most {workers} concurrent, skill {skill.name}")
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = [pool.submit(execute_one, task, i, folder / f'rollout-{i}', skill,
-                                       config, backend_factory, model_factory, **execution_options) for i in range(count)]
+                futures = []
+                for i in range(count):
+                    options = dict(execution_options)
+                    if tree_plan and tree_plan['status'] == 'planned' and i < 4:
+                        options['tree_direction'] = tree_plan['routes'][i]
+                    futures.append(pool.submit(execute_one, task, i, folder / f'rollout-{i}', skill,
+                                               config, backend_factory, model_factory, **options))
                 failures = []
                 for future in futures:
                     try:
@@ -150,24 +160,30 @@ def run_group(task, folder, skill, config, *, backend_factory=make_backend, mode
         inline_proxy_sup = None
         evidence, limit = full_evidence(valid)
         policy = zero_gt_opts.get('submission_policy') if zero_gt else 'selector'
+        # Use MaTTS's bounded judge without switching public-CI learning to proxy labels.
+        dual_best_of_five = dual_tree.enabled(config) and count == 5 and not zero_gt
+        if dual_best_of_five:
+            policy = 'proxy_best'
         if not training and count == 1:
             chosen = valid[0]['rollout']
-        if not training and count > 1:
+        if count > 1 and (not training or dual_best_of_five):
             if policy == 'synth_route':
                 chosen = valid[-1]['rollout']
             elif policy == 'first':
                 chosen = valid[0]['rollout']
             elif policy == 'proxy_best':
-                if defer_scoring:
+                if defer_scoring and not dual_best_of_five:
                     chosen = None  # Chosen by Proxy Judge strictly before update & formal scoring.
                 else:
                     inline_proxy_sup = build_proxy_supervision(
                         task, results, None, config, model_factory,
                         folder=folder, peer_digest=peer_digest, synth_h0=synth_h0_md,
                     )
-                    chosen = inline_proxy_sup['selected_rollout']
+                    # A training pick is diagnostic only, independent of all-route supervision.
+                    if not training:
+                        chosen = inline_proxy_sup['selected_rollout']
                     write_json(folder / 'selection.json', {
-                        'rollout': chosen,
+                        'rollout': inline_proxy_sup['selected_rollout'],
                         'reason': inline_proxy_sup.get('best_reason') or 'proxy_best',
                         'source': 'llm_proxy_judge',
                     })
@@ -239,20 +255,27 @@ def run_group(task, folder, skill, config, *, backend_factory=make_backend, mode
         else:
             scores = _execute_grading(order, selected_route=chosen)
         selector_usage = selector.stats() if selector else {'calls': 0, 'input_tokens': 0, 'output_tokens': 0, 'cost_usd': 0}
+        if inline_proxy_sup is not None:
+            selector_usage = inline_proxy_sup['usage']
         report = {'task_id': task['id'], 'execution_mode': mode, 'rollouts': count,
                   'rollout_workers': workers, 'selected': chosen,
                   'phase': phase, 'supervision_complete': training,
                   'graded_rollouts': list(scores), 'success': None if (training or defer_scoring) else scores[chosen]['success'], 'skill_version': skill.name, 'seconds': time.monotonic()-started,
                   'selector_usage': selector_usage,
                   'skill_injected_rollouts': sum(r['skill_injected'] for r in results)}
+        if tree_plan is not None:
+            report['tree_planner'] = tree_plan
         if not training and not defer_scoring and len(scores) > 1:
             pass_count = sum(1 for v in scores.values() if v.get('success') is True)
             report['pass_at_k'] = pass_count > 0
             report['route_pass_count'] = pass_count
             report['route_pass_rate'] = pass_count / len(scores)
         if inline_proxy_sup is not None and not defer_scoring:
+            picked_id = inline_proxy_sup['selected_rollout']
+            if dual_best_of_five:
+                report['best_of_5_rollout'] = picked_id
             report['proxy_judge_audit'] = audit_proxy_supervision(
-                inline_proxy_sup, chosen, scores[chosen], folder, all_formal_scores=scores,
+                inline_proxy_sup, picked_id, scores[picked_id], folder, all_formal_scores=scores,
             )
         if config.get('skill_access', {}).get('enabled'):
             from rsi.skills.access import receipts
@@ -278,12 +301,11 @@ def run_group(task, folder, skill, config, *, backend_factory=make_backend, mode
                 'index_hash': routing.context.index_hash,
                 'route_file_sha256': hashlib.sha256((folder / 'skill-route.json').read_bytes()).hexdigest()}
         synth_h0_usage = (synth_h0_result or {}).get('usage') or {'input_tokens': 0, 'output_tokens': 0}
-        inline_proxy_usage = (inline_proxy_sup or {}).get('usage') or {'input_tokens': 0, 'output_tokens': 0}
         for key in ('input_tokens', 'output_tokens'):
             report[key] = (sum(r['usage'][key] + r.get('action_repair_usage', {}).get(key, 0) for r in results)
-                           + selector_usage[key]
-                           + int(synth_h0_usage.get(key) or 0)
-                           + int(inline_proxy_usage.get(key) or 0))
+                           + int(selector_usage.get(key) or 0)
+                           + int(tree_plan['usage'].get(key, 0) if tree_plan else 0)
+                           + int(synth_h0_usage.get(key) or 0))
         report['tokens'] = report['input_tokens'] + report['output_tokens']
         if task.get('chain'):
             report['chain'] = task['chain']
@@ -424,6 +446,8 @@ def _continue_experiment(tasks, config, output, seed, store, state, backend_fact
                 if reason:
                     raise ValueError(reason)
             state, tree_info = ensure_run_tree(output, state, config)
+            if dual_tree.enabled(config):
+                state = general_learning.ensure_bank(output, state, config)
         online_evomem = config['evolve'] and config.get('skill_update_method') == 'evomem'
         online_matts = config['evolve'] and config.get('skill_update_method') == 'matts'
         zero_gt_opts = online_zero_gt_settings(config) if online_zero_gt_enabled(config) else {'enabled': False}
@@ -455,6 +479,9 @@ def _continue_experiment(tasks, config, output, seed, store, state, backend_fact
                 block['enabled'] = True
                 block['tree'] = str(tree_info['path'])
                 task_config['progressive_tree'] = block
+                if dual_tree.enabled(config):
+                    general_bank = general_learning.load_bank(output, state['current_general_version'])
+                    task_config['_general_document'] = general_bank['tree']
             elif online_evomem:
                 task_config = {**config, '_evomem_run_dir': str(output), '_evomem_version': evomem_version}
             elif online_matts:
@@ -727,6 +754,30 @@ def _continue_experiment(tasks, config, output, seed, store, state, backend_fact
                 for key in ('input_tokens', 'output_tokens'):
                     report[key] += int(zg_totals.get(key) or 0)
                 report['tokens'] = report['input_tokens'] + report['output_tokens']
+            success_receipt = folder / 'trace2skill' / 'success-tree.json'
+            if success_receipt.is_file():
+                usage = read_json(success_receipt).get('consolidation_usage')
+                if usage:
+                    update['tree_consolidation_usage'] = usage
+                    for key in ('input_tokens', 'output_tokens'):
+                        report[key] += int(usage.get(key) or 0)
+                    report['tokens'] = report['input_tokens'] + report['output_tokens']
+            refinements = {
+                path.stem: read_json(path)
+                for path in sorted((folder / 'skill-self-refine').glob('*.json'))
+            }
+            if refinements:
+                usage = {
+                    key: sum(int((record.get('usage') or {}).get(key, 0)) for record in refinements.values())
+                    for key in ('calls', 'input_tokens', 'output_tokens')
+                }
+                update['skill_self_refine'] = {
+                    'decisions': {branch: record['decision'] for branch, record in refinements.items()},
+                    'usage': usage,
+                }
+                for key in ('input_tokens', 'output_tokens'):
+                    report[key] += usage[key]
+                report['tokens'] = report['input_tokens'] + report['output_tokens']
             fallback_usage = folder / 'traditional-failure' / 'trace2skill' / 'usage.json'
             if fallback_usage.is_file():
                 totals = read_json(fallback_usage)
@@ -754,6 +805,19 @@ def _continue_experiment(tasks, config, output, seed, store, state, backend_fact
                 after_tree = tree_info['version']
                 tree_accepted = False
                 if tree_result and tree_result.get('accepted'):
+                    from rsi.skills import route_maintenance, semantic_maintenance
+                    for field, stage in (('semantic_maintenance', semantic_maintenance),
+                                         ('route_maintenance', route_maintenance)):
+                        if not task_config['progressive_tree'].get(field):
+                            continue
+                        stage.maintain_specific(tree_result, task_config, folder, output, model_factory)
+                        if field in tree_result:
+                            update[field] = tree_result[field]
+                            for key in ('input_tokens', 'output_tokens'):
+                                report[key] += int(update[field]['usage'].get(key) or 0)
+                            report['tokens'] = report['input_tokens'] + report['output_tokens']
+                    if tree_result.get('leaves'):
+                        update['tree_leaves'] = tree_result['leaves']
                     after_tree = tree_result['version']
                     leaves = tree_result.get('accepted_leaves') or leaves
                     tree_accepted = True
@@ -779,6 +843,21 @@ def _continue_experiment(tasks, config, output, seed, store, state, backend_fact
                 update['fallback'] = 'none' if tree_result is None else (tree_result.get('fallback') or 'none')
                 if tree_result is not None and tree_result.get('fallback_detail'):
                     update['fallback_detail'] = tree_result['fallback_detail']
+            if dual_tree.enabled(config):
+                before = state['current_general_version']
+                after = before
+                receipt = {'status': 'frozen', 'usage': {}}
+                if config['evolve']:
+                    learned_bank, receipt = general_learning.learn(
+                        general_bank, task, results, supervision, task_config, folder, model_factory)
+                    if learned_bank != general_bank:
+                        after = general_learning.save_update(output, general_bank, learned_bank, receipt)
+                    for key in ('input_tokens', 'output_tokens'):
+                        report[key] += int(receipt['usage'].get(key) or 0)
+                    report['tokens'] = report['input_tokens'] + report['output_tokens']
+                update.update(before_general_version=before, after_general_version=after,
+                              general_learning=receipt)
+                report['general_tree'] = {'version': before, 'learning': receipt}
             report['group_seconds'] = group_seconds
             report['skill_update_seconds'] = time.monotonic() - update_started
             if deferred is not None:

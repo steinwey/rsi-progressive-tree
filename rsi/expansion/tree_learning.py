@@ -24,6 +24,7 @@ from rsi.expansion.mechanism import (
     parse_json_reply, revise_mechanism_rule, summarize_cross_rollout_failures, validate_skill_bullet,
 )
 from rsi.expansion.pipeline import _make_model_caller, solve_synth_variant, synthesize_variant_in_docker
+from rsi.expansion.skill_refinement import LeafMerge, refine_candidate, with_expansion_hint
 from rsi.skills.progressive_tree import (
     adopt_verified_leaf, candidate_leaf_id, candidate_texts, commit_tree, content_version,
     empty_pending_pool, evidence_for_disclosures, explicit_action_evidence,
@@ -67,6 +68,71 @@ def unsupported_learning(config) -> str | None:
 def _empty_proposal(reason: str, completion: str = 'no_changes') -> dict:
     return {'changes': {}, 'reason': reason, 'completion': completion, 'evidence_rollouts': [],
             'changelog': [], 'model_changelog': []}
+
+
+def _prepare_failure_mechanism(mechanism, tree, evidence, config, folder, model_factory,
+                               accepted_leaves, usage, *, output=None, origin_pass_rollouts=()):
+    source = {
+        key: str(evidence.get(key) or '')[:2000]
+        for key in ('task_prompt', 'analysis_report', 'wrong_patch', 'passing_patch', 'trajectory_excerpt')
+    }
+    if origin_pass_rollouts:
+        source['passing_patch'] = str(evidence.get('passing_patch') or '')[:4000]
+    mechanism = refine_candidate(
+        mechanism, tree=tree, config=config, evidence=source, model_factory=model_factory,
+        receipt_path=folder / 'skill-self-refine' / 'failure.json', request_expansion_hint=True,
+        accepted_leaves=accepted_leaves,
+        verification_tier='origin_pass' if origin_pass_rollouts else None,
+    )
+    expansion = folder / 'expansion'
+    if isinstance(mechanism, LeafMerge):
+        merge = mechanism
+        mechanism = merge.mechanism
+        write_json(expansion / 'mechanism.json', mechanism.to_dict())
+        merged = {
+            'accepted': False, 'decision': 'already_present', 'fallback': 'none',
+            'origin_pass': True, 'mechanism_id': mechanism.mechanism_id,
+            'accepted_leaves': dict(accepted_leaves or {}), 'usage': usage,
+            'declares_skill_effective': False, 'skill_written': False,
+        }
+        try:
+            committed = _commit_open_leaf(
+                {'id': mechanism.source_task_id}, mechanism, tree, config, output, accepted_leaves,
+                source='trace2skill_pass', verification_tier='origin_pass',
+                provisional=True, cross_path_verified=False, revise_leaf_id=merge.leaf_id,
+                extra_provenance={'origin_pass': True, 'evidence_rollouts': origin_pass_rollouts},
+            )
+        except ValueError as exc:
+            merged.update(decision='origin_pass_materialize_rejected', reason=str(exc))
+        else:
+            if committed is not None:
+                merged.update(
+                    accepted=True, decision='origin_pass_leaf_merged', skill_written=True,
+                    version=committed['version'], accepted_leaves=committed['accepted_leaves'],
+                    leaf={'leaf_id': committed['leaf_id'], 'version': committed['leaf_version'],
+                          'session': 'origin-pass', 'written': True, 'revised': True},
+                )
+        write_json(expansion / 'expansion.json', merged)
+        return None, merged
+    if mechanism is not None:
+        write_json(expansion / 'mechanism.json', mechanism.to_dict())
+        return mechanism, None
+    skipped = {
+        'accepted': False, 'decision': 'self_refine_skipped', 'fallback': 'none',
+        'accepted_leaves': dict(accepted_leaves or {}), 'usage': usage,
+        'declares_skill_effective': False, 'skill_written': False,
+    }
+    write_json(expansion / 'expansion.json', skipped)
+    return None, skipped
+
+
+def _candidate_expansion_context(config, folder, prediction_context):
+    if not config.get('progressive_tree', {}).get('self_refine', {}).get('use_expansion_hint'):
+        return prediction_context
+    receipt = folder / 'skill-self-refine' / 'failure.json'
+    if not receipt.is_file():
+        return prediction_context
+    return with_expansion_hint(prediction_context, read_json(receipt).get('expansion_hint'))
 
 
 def _grade_with_backend(backend_factory, config):
@@ -480,7 +546,7 @@ def _failure_pipeline(config):
     block = config.get('progressive_tree') if isinstance(config, dict) else None
     if isinstance(block, dict) and block.get('enabled') is True:
         mode = block.get('failure_pipeline')
-        if mode in ('diverge_first', 'trace2skill_first'):
+        if mode in ('diverge_first', 'trace2skill_first', 'trace2skill_pass'):
             return mode
     return 'diverge_first'
 
@@ -634,7 +700,7 @@ def _open_leaf_title_and_summary(mechanism):
 
 def _commit_open_leaf(task, mechanism, tree, config, output, accepted_leaves, *,
                       source, verification_tier, provisional, cross_path_verified,
-                      extra_provenance=None):
+                      extra_provenance=None, revise_leaf_id=None):
     """Materialize one open-root leaf with consistent facet, trigger_cue, calibration, and compaction."""
     provenance = {
         'source': source,
@@ -662,6 +728,7 @@ def _commit_open_leaf(task, mechanism, tree, config, output, accepted_leaves, *,
         title=title,
         summary=summary,
         provenance=provenance, calibration=calibration,
+        revise_leaf_id=revise_leaf_id,
     )
     if adopted is None:
         return None
@@ -970,8 +1037,12 @@ def learn_failure_on_tree(task, results, scores, skill, config, folder, output, 
                'declares_skill_effective': False, 'skill_written': False}
         write_json(exp / 'expansion.json', out)
         return out
-    write_json(exp / 'mechanism.json', mechanism.to_dict())
     tree = load_tree(tree_path)
+    mechanism, skipped = _prepare_failure_mechanism(
+        mechanism, tree, evidence, config, folder, model_factory, accepted_leaves, usage)
+    if skipped is not None:
+        return skipped
+    prediction_context = _candidate_expansion_context(config, folder, prediction_context)
     grounded = grounded_mount(tree, failure_results, evidence.get('failed_rollout'))
     source_mount = _source_mount(grounded)
     slot_occupied = (
@@ -1583,45 +1654,16 @@ def _note_success_tree(folder, payload):
     write_json(target / 'success-tree.json', payload)
 
 
-def _bullet_lesson_from_added(added, current):
+def _bullet_lessons_from_added(added, current):
     for name in sorted(added):
         before = set((current.get(name) or '').splitlines())
         for line in added[name].splitlines():
-            stripped = line.strip()
-            if not stripped or line in before:
+            if line in before:
                 continue
-            match = re.fullmatch(r'- \*\*(.+?):\*\*\s*(.+)', stripped)
+            match = re.fullmatch(r'- \*\*(.+?):\*\*\s*(.+)', line.strip())
             if match:
-                return {'title': match.group(1).strip(), 'description': match.group(2).strip(),
-                        'content': match.group(2).strip(), 'type': 'success_memory'}
-    return None
-
-
-def _success_item(records):
-    found = []
-    if not isinstance(records, list):
-        return None
-    for record in records:
-        if not isinstance(record, dict):
-            continue
-        if record.get('record_source') not in ('success', None):
-            continue
-        for item in record.get('items') or []:
-            if not isinstance(item, dict):
-                continue
-            title, content = item.get('title'), item.get('content')
-            if not isinstance(title, str) or not isinstance(content, str):
-                continue
-            if not title.strip() or not content.strip():
-                continue
-            if item.get('type') not in ('success_memory', None):
-                continue
-            found.append(item)
-    for kind in ('success_memory', None):
-        for item in found:
-            if item.get('type') == kind:
-                return item
-    return None
+                yield {'title': match.group(1).strip(), 'description': match.group(2).strip(),
+                       'content': match.group(2).strip(), 'type': 'success_memory'}
 
 
 def _mechanism_from_success_lesson(task, item, *, allow_visible_test_names: bool = False):
@@ -1673,10 +1715,20 @@ def _mechanism_from_success_lesson(task, item, *, allow_visible_test_names: bool
     )
 
 
-SUCCESS_CONSOLIDATE_PROMPT = """You consolidate reusable online repository-evolution lessons extracted from multiple passing rollouts of the same task into ONE detailed, high-consensus progressive tree leaf.
+_LEAF_RULES = """
+Return JSON {"lessons": [...]} with zero or more independent lessons. Each lesson teaches ONE
+concrete mechanism. Separate unrelated changes even in one patch. Combine paraphrases of the same
+trigger and corrective action. A single well-supported local detail is enough. Never pad a quota.
+Use a short discriminating title and an observable trigger (description), saving the actual fix for
+content. Include a concrete check with its expected outcome. Prefer a mechanism facet (state, api,
+io, config, input, output, error, validate). Reserve workflow for actual investigation workflows.
+List only supporting rollout numbers in evidence_rollouts. Omit weak ideas and incidental detail.
+"""
 
+
+SUCCESS_CONSOLIDATE_PROMPT = """Consolidate repository lessons from passing trajectories by mechanism.
 CRITICAL RULES:
-1. Prioritize the MOST RECURRING / SHARED engineering patterns, invariants, and verification workflows across the passing rollouts rather than one-off typos.
+1. Keep useful repository-specific behavior even when only one rollout identified it.
 2. NEVER mention Trace2Skill analyzer-only tools (`evaluate_diagnostic_patch`, `run_probe`, `read_evidence`, `read_source`) or `ACTION: TASK_COMPLETE`, and NEVER paste raw multi-hunk `diff --git` patches or cite hidden evaluation grader outputs.
 3. Because this is ONLINE WITHIN-REPOSITORY evolution, concrete repository details ARE encouraged whenever they transfer to later milestones in the same repository:
    - exact source file paths (e.g., `src/click/core.py`),
@@ -1685,11 +1737,11 @@ CRITICAL RULES:
    - call chains, state invariants, and subtle edge cases,
    - targeted local verification commands, visible test module paths, and visible repository test names (`pytest tests/test_options.py -k ...`).
 4. Budgets: `title` <= 120 chars, `description` <= 320 chars (trigger conditions + key module/symbol cues), `content` <= 1600 chars (detailed step-by-step actionable guidance, code idioms, invariants, and edge cases; multi-line bullets allowed), optional `anti_pattern` <= 500 chars, optional `verification` <= 500 chars, optional `applicability_boundary` <= 320 chars.
-5. Return ONLY a valid JSON object with keys:
+5. Each lesson has keys:
    `title`, `description`, `content`, `anti_pattern`, `verification`, `applicability_boundary`,
    `facet` (one of: `workflow`, `input`, `validate`, `output`, `config`, `state`, `error`, `api`, `io`, `other`),
-   `secondary_facet` (optional second facet from the same list, or `""`).
-"""
+   `secondary_facet` (optional second facet from the same list, or `""`), `evidence_rollouts`.
+""" + _LEAF_RULES
 
 
 def _all_success_items(records):
@@ -1722,18 +1774,15 @@ def _all_success_items(records):
     return found
 
 
-def _consolidate_success_items(task, items, config, model_factory, *, synth_h0=None, allow_visible_test_names: bool = False):
-    """Distill multiple passing-rollout success_memory items (plus optional H0) into one shared lesson."""
-    if not items:
-        return None, None
-    if (len(items) == 1 and synth_h0 is None) or model_factory is None:
-        return items[0], None
-    strip_tests = not allow_visible_test_names
+def _consolidate_success_items(task, items, config, model_factory, *, synth_h0=None):
+    """Keep independently reusable mechanisms separate across passing rollouts."""
+    if not items or model_factory is None:
+        return items, None
     model_call, usage = _make_model_caller(config, model_factory=model_factory)
     payload = {
         'task_id': str(task.get('id') or ''),
         'repo': str(task.get('repo') or ''),
-        'passing_rollout_lessons': items[:20],
+        'passing_rollout_lessons': items,
     }
     if isinstance(synth_h0, dict):
         if isinstance(synth_h0.get('per_route_critiques'), list):
@@ -1742,42 +1791,24 @@ def _consolidate_success_items(task, items, config, model_factory, *, synth_h0=N
             payload['synth_h0'] = synth_h0['h0']
     try:
         raw = model_call(SUCCESS_CONSOLIDATE_PROMPT, json.dumps(payload, ensure_ascii=False, indent=2))
-        obj = parse_json_reply(raw)
-        title = _plain_sentence(str(obj.get('title') or ''), 120, strip_test_names=strip_tests).strip(' :*')
-        content = _clean_rich_text(str(obj.get('content') or ''), 1800, strip_test_names=strip_tests)
-        description = _plain_sentence(str(obj.get('description') or content), 360, strip_test_names=strip_tests)
-        anti_pattern = _clean_rich_text(str(obj.get('anti_pattern') or ''), 600, strip_test_names=strip_tests)
-        verification = _clean_rich_text(str(obj.get('verification') or obj.get('check') or ''), 600, strip_test_names=strip_tests)
-        applicability = _clean_rich_text(str(obj.get('applicability_boundary') or ''), 400, strip_test_names=strip_tests)
-        if not title or len(content) < 12:
-            raise ValueError('Consolidated success lesson missing title or content')
-        bullet = f'- **{title}:** {_plain_sentence(content, 1800, strip_test_names=strip_tests)}'
-        if validate_skill_bullet(bullet, allow_visible_test_names=allow_visible_test_names):
-            raise ValueError('Consolidated success bullet failed validation')
-        facet = normalize_facet(obj.get('facet')) or 'workflow'
-        secondary = normalize_facet(obj.get('secondary_facet'))
-        if secondary == facet:
-            secondary = ''
-        return {
-            'title': title,
-            'description': description or content,
-            'content': content,
-            'anti_pattern': anti_pattern,
-            'verification': verification,
-            'applicability_boundary': applicability,
-            'type': 'success_memory',
-            'facet': facet,
-            'secondary_facet': secondary,
-        }, usage
-    except Exception:  # noqa: BLE001
-        return items[0], usage
+        return _lesson_list(parse_json_reply(raw)), usage
+    except Exception as exc:
+        return items, {**usage, 'fallback': str(exc)[:200]}
+
+
+def _lesson_list(reply):
+    # Older models and recorded runs returned a single lesson object.
+    lessons = reply.get('lessons', [reply])
+    if not isinstance(lessons, list):
+        raise ValueError('Expected a list of lessons')
+    return [item for item in lessons if isinstance(item, dict) and item.get('title') and item.get('content')]
 
 
 def _materialize_success_leaf(task, skill, config, folder, output, *, raw_proposal, success_ids,
                               base_tree_path, accepted_leaves, model_factory=None,
                               source_tag='success_trace', verification_tier='success_trace',
-                              ground_truth_used=None):
-    """Write one passing-rollout lesson directly into the progressive tree without touching SKILL.md."""
+                              ground_truth_used=None, results=()):
+    """Write independent passing-rollout lessons directly into the progressive tree without touching SKILL.md."""
     from rsi.skills.directory import directory_schema
     if not isinstance(raw_proposal, dict):
         _note_success_tree(folder, {'detail': 'success_no_lesson'})
@@ -1787,39 +1818,109 @@ def _materialize_success_leaf(task, skill, config, folder, output, *, raw_propos
     rollouts = _rollout_ids(raw_proposal.get('evidence_rollouts'), success_ids)
     records_path = Path(folder) / 'trace2skill' / 'editor-records.json'
     records = read_json(records_path) if records_path.is_file() else raw_proposal.get('editor_records')
-    item = None
+    lessons = []
     consolidate_usage = None
     if added:
-        # Backward-compatible path when a caller returned SKILL.md additions.
-        item = _bullet_lesson_from_added(added, current)
-        if item is None and isinstance(records, list):
-            item = _success_item(records)
-        if item is None:
+        # Legacy editors may emit several Markdown additions in a single task.
+        lessons = list(_bullet_lessons_from_added(added, current))
+        if not lessons:
+            # Legacy editor evidence was attributed at the proposal level.
+            lessons = [dict(item, evidence_rollouts=rollouts) for item in _all_success_items(records)]
+        if not lessons:
             item = _lesson_from_added(added, current)
-            if item is not None and item.get('title') == 'Origin failure lesson':
-                item = dict(item, title='Success trace lesson', type='success_memory')
-    elif raw_proposal.get('completion') == 'analysis_only' or isinstance(records, list):
-        # Editor-free path: consolidate directly from Trace2Skill success analysis records.
-        items = _all_success_items(records)
-        if items:
-            item, consolidate_usage = _consolidate_success_items(
-                task, items, config, model_factory, synth_h0=_load_synth_h0(folder),
-                allow_visible_test_names=(ground_truth_used is False),
-            )
-    if item is None:
-        _note_success_tree(folder, {'detail': 'success_no_lesson'})
-        return {'accepted': False, 'detail': 'success_no_lesson'}
-    allow_visible_tests = (ground_truth_used is False)
+            if item:
+                lessons = [dict(item, title='Success trace lesson', type='success_memory')]
+    else:
+        lessons, consolidate_usage = _consolidate_success_items(
+            task, _all_success_items(records), config, model_factory, synth_h0=_load_synth_h0(folder))
+    result = _publish_lessons(task, lessons, config, folder, output, base_tree_path, accepted_leaves,
+                              rollouts, source_tag, verification_tier, ground_truth_used,
+                              model_factory=model_factory, records=records, results=results)
+    receipt = {'detail': result.get('decision') or result.get('detail'),
+               'editor_skipped': raw_proposal.get('completion') == 'analysis_only',
+               'outcomes': result.pop('outcomes'), 'evidence_rollouts': result.get('evidence_rollouts', [])}
+    if result['accepted']:
+        receipt.update(version=result['version'], leaf_id=result['leaf']['leaf_id'],
+                       leaves=result['leaves'], facet=result['leaf']['facet'])
+    if consolidate_usage:
+        receipt['consolidation_usage'] = consolidate_usage
+    _note_success_tree(folder, receipt)
+    return result
+
+
+def _publish_lessons(task, lessons, config, folder, output, base_tree_path, accepted_leaves,
+                     rollouts, source_tag, verification_tier, ground_truth_used, *,
+                     model_factory=None, records=(), results=()):
+    from rsi.skills.progressive_tree import validate_tree
+    tree = load_tree(base_tree_path)
+    outcomes, written = [], {}
+    accepted = dict(accepted_leaves or {})
+    for index, item in enumerate(lessons):
+        support = item.get('evidence_rollouts') or [item.get('rollout')]
+        ids = [rid for rid in rollouts if rid in support] if isinstance(support, list) else []
+        try:
+            outcome = _stage_lesson(task, item, tree, accepted, ids or rollouts, config, folder,
+                                    source_tag, verification_tier, ground_truth_used,
+                                    model_factory, records, results, index)
+        except (ValueError, TypeError, AttributeError) as exc:
+            outcome = {'detail': 'success_materialize_rejected', 'error': str(exc)}
+        adopted = outcome.pop('adopted', None)
+        outcomes.append(outcome)
+        if adopted:
+            document = adopted['document']
+            tree = validate_tree(document)
+            accepted = adopted['accepted_leaves']
+            written[adopted['leaf_id']] = outcome['leaf']
+    if not written:
+        return {'accepted': False, 'outcomes': outcomes,
+                'detail': outcomes[-1]['detail'] if outcomes else 'success_no_lesson'}
+    stored = commit_tree(output, document, accepted, config=config)
+    leaves = list(written.values())
+    return {'accepted': True, 'outcomes': outcomes, 'leaves': leaves, 'leaf': leaves[0],
+            'mechanism_id': leaves[0]['mechanism_id'],
+            'decision': 'success_leaf_merged' if all(l.get('revised') for l in leaves) else 'success_leaf_accepted',
+            'version': stored['version'], 'accepted_leaves': accepted,
+            'evidence_rollouts': sorted({rid for l in leaves for rid in l['evidence_rollouts']})}
+
+
+def _stage_lesson(task, item, tree, accepted_leaves, rollouts, config, folder, source_tag,
+                  verification_tier, ground_truth_used, model_factory, records, results, index):
+    allow_visible_tests = ground_truth_used is False
     mechanism = _mechanism_from_success_lesson(task, item, allow_visible_test_names=allow_visible_tests)
     if mechanism is None:
-        _note_success_tree(folder, {'detail': 'success_invalid_lesson'})
-        return {'accepted': False, 'detail': 'success_invalid_lesson'}
-    tree = load_tree(base_tree_path)
-    if any(mechanism.candidate_skill_bullet in node.operation
-           for node in tree.nodes.values() if node.kind == 'skill'):
-        _note_success_tree(folder, {'detail': 'success_already_materialized'})
-        return {'accepted': False, 'detail': 'success_already_materialized'}
-    facet = normalize_facet(item.get('facet')) or 'workflow'
+        return {'detail': 'success_invalid_lesson'}
+    initial_mechanism = mechanism
+    refinement_enabled = config.get('progressive_tree', {}).get('self_refine', {}).get('enabled')
+    revise_leaf_id = None
+    if refinement_enabled:
+        evidence = {'task_prompt': str(task.get('prompt') or '')[:2000]}
+        for number, lesson in enumerate(_all_success_items(records)):
+            if lesson['rollout'] is None or lesson['rollout'] in rollouts:
+                evidence[f'success_lesson_{number}'] = json.dumps(lesson, ensure_ascii=False)[:1400]
+        for result in results:
+            if result.get('rollout') in rollouts:
+                evidence[f'passing_patch_{result["rollout"]}'] = str(result.get('artifact') or '')[:4000]
+        failure_path = Path(folder) / 'expansion' / 'mechanism.json'
+        if not failure_path.is_file():
+            failure_path = Path(folder) / 'trace2skill-failure' / 'mechanism.json'
+        sibling = None
+        if failure_path.is_file():
+            failed_candidate = read_json(failure_path)
+            sibling = {key: str(failed_candidate.get(key) or '')[:500]
+                       for key in ('trigger_conditions', 'invariant_behavior', 'check')}
+        mechanism = refine_candidate(
+            mechanism, tree=tree, config=config, evidence=evidence, model_factory=model_factory,
+            receipt_path=Path(folder) / 'skill-self-refine' / (f'success-{index}.json' if index else 'success.json'),
+            sibling_candidate=sibling,
+            accepted_leaves=accepted_leaves, verification_tier=verification_tier,
+        )
+        if mechanism is None:
+            return {'accepted': False, 'detail': 'self_refine_skipped'}
+        if isinstance(mechanism, LeafMerge):
+            revise_leaf_id, mechanism = mechanism.leaf_id, mechanism.mechanism
+    if not refinement_enabled and candidate_leaf_id(mechanism.mechanism_id) in tree.nodes:
+        return {'detail': 'success_already_materialized'}
+    facet = normalize_facet(item.get('facet')) or 'other'
     secondary_facet = normalize_facet(item.get('secondary_facet'))
     provenance = {
         'source': source_tag,
@@ -1832,44 +1933,32 @@ def _materialize_success_leaf(task, skill, config, folder, output, *, raw_propos
         provenance['ground_truth_used'] = bool(ground_truth_used)
     if secondary_facet and secondary_facet != facet:
         provenance['secondary_facet'] = secondary_facet
-    cue = _safe_trigger_cue(item.get('description') or '', item.get('content') or '',
+    description = item.get('description') or ''
+    content = item.get('content') or ''
+    if mechanism is not initial_mechanism:
+        description, content = mechanism.trigger_conditions, mechanism.invariant_behavior
+    cue = _safe_trigger_cue(description, content,
                             mechanism.invariant_behavior, mechanism.candidate_skill_bullet,
                             strip_test_names=not allow_visible_tests)
     if cue:
         provenance['trigger_cue'] = cue
     calibration = {'provisional': True, 'cross_path_verified': False}
-    try:
-        adopted = materialize_open_leaf(
-            tree, tree.root, mechanism, accepted_leaves,
-            title=_plain_sentence(item.get('title') or '', 120, strip_test_names=not allow_visible_tests).strip(' :*') or 'Success trace lesson',
-            summary=_plain_sentence(item.get('description') or item.get('content') or '', 360, strip_test_names=not allow_visible_tests),
-            provenance=provenance, calibration=calibration,
-        )
-    except ValueError as exc:
-        _note_success_tree(folder, {'detail': 'success_materialize_rejected', 'error': str(exc)})
-        return {'accepted': False, 'detail': 'success_materialize_rejected', 'error': str(exc)}
+    adopted = materialize_open_leaf(
+        tree, tree.root, mechanism, accepted_leaves,
+        title=_plain_sentence(item.get('title') or '', 120, strip_test_names=not allow_visible_tests).strip(' :*') or 'Success trace lesson',
+        summary=_plain_sentence(description or content, 360, strip_test_names=not allow_visible_tests),
+        provenance=provenance, calibration=calibration,
+        revise_leaf_id=revise_leaf_id,
+    )
     if adopted is None:
-        _note_success_tree(folder, {'detail': 'success_already_materialized'})
-        return {'accepted': False, 'detail': 'success_already_materialized'}
-    stored = commit_tree(output, adopted['document'], adopted['accepted_leaves'], config=config)
-    leaf = {'leaf_id': adopted['leaf_id'], 'version': adopted['version'],
-            'session': 'success-trace', 'written': True}
-    receipt = {'detail': 'success_leaf_accepted', 'version': stored['version'],
-               'leaf_id': adopted['leaf_id'], 'evidence_rollouts': rollouts,
-               'editor_skipped': raw_proposal.get('completion') == 'analysis_only',
-               'facet': facet}
-    if consolidate_usage:
-        receipt['consolidation_usage'] = consolidate_usage
-    _note_success_tree(folder, receipt)
-    return {
-        'accepted': True,
-        'decision': 'success_leaf_accepted',
-        'mechanism_id': mechanism.mechanism_id,
-        'leaf': leaf,
-        'version': stored['version'],
-        'accepted_leaves': stored['accepted_leaves'],
-        'evidence_rollouts': rollouts,
-    }
+        return {'detail': 'success_already_materialized'}
+    leaf = {'leaf_id': adopted['leaf_id'], 'version': adopted['version'], 'facet': facet,
+            'mechanism_id': mechanism.mechanism_id, 'evidence_rollouts': rollouts,
+            'session': 'zero-gt-proxy-contrast' if verification_tier == 'proxy_contrast' else 'success-trace',
+            'written': True}
+    if revise_leaf_id:
+        leaf['revised'] = True
+    return {'detail': 'merged' if revise_leaf_id else 'added', 'adopted': adopted, 'leaf': leaf}
 
 
 def _rollout_from_record(record):
@@ -2343,8 +2432,14 @@ def learn_failure_trace2skill_first(task, results, scores, skill, config, folder
             write_json(exp / 'expansion.json', out)
             return out
 
-    write_json(exp / 'mechanism.json', mechanism.to_dict())
     tree = load_tree(tree_path)
+    mechanism, skipped = _prepare_failure_mechanism(
+        mechanism, tree, evidence, config, folder, model_factory, accepted_leaves, usage,
+        output=output, origin_pass_rollouts=preanalysis['pass_rollouts'] if preanalysis_pass else (),
+    )
+    if skipped is not None:
+        return skipped
+    prediction_context = _candidate_expansion_context(config, folder, prediction_context)
     grounded = grounded_mount(tree, failure_results, evidence.get('failed_rollout'))
     source_mount = _source_mount(grounded)
     slot_occupied = (
@@ -2460,6 +2555,93 @@ def learn_failure_trace2skill_first(task, results, scores, skill, config, folder
     return out
 
 
+def learn_failure_from_origin_pass(task, results, skill, config, folder, output, *,
+                                   model_factory, supervision, prepared_evidence,
+                                   evolve, failure_ids, tree_path, accepted_leaves):
+    """Review each independent memory item from verified diagnostics."""
+    analysis = _run_trace2skill_failure_analysis(
+        task, results, skill, config, folder, model_factory=model_factory, supervision=supervision,
+        prepared_evidence=prepared_evidence, evolve=evolve, failure_ids=failure_ids,
+    )
+    result = {'accepted': False, 'decision': 'no_origin_pass_lesson', 'fallback': 'none',
+              'accepted_leaves': dict(accepted_leaves or {})}
+    if not analysis['passed']:
+        return result
+    folder = Path(folder)
+    leaves = {}
+    seen = set()
+    for record in analysis['pass_records']:
+        rid = _rollout_from_record(record)
+        valid = [x for x in record['items'] if isinstance(x, dict) and x.get('content') and x.get('title')]
+        items = [x for x in valid if x.get('type') == 'failure_memory']
+        if not items:
+            items = [x for x in valid if x.get('type') in ('failure_cause', None)]
+        for item in items:
+            mechanism = _mechanism_from_lesson(task, item)
+            if not mechanism or mechanism.mechanism_id in seen:
+                continue
+            index = len(seen)
+            seen.add(mechanism.mechanism_id)
+            branch = _publish_diagnostic(task, item, mechanism, analysis, config, folder, output,
+                                         model_factory, tree_path, result['accepted_leaves'], index, rid)
+            if branch['accepted']:
+                leaves[branch['leaf']['leaf_id']] = branch['leaf']
+                result = branch
+                tree_path = Path(output) / 'trees/versions' / (branch['version'] + '.yaml')
+            elif not leaves:
+                result = branch
+    if leaves:
+        result['leaves'] = list(leaves.values())
+        write_json(folder / 'trace2skill-failure' / 'origin-pass-tree.json', result)
+    return result
+
+
+def _publish_diagnostic(task, item, mechanism, analysis, config, folder, output,
+                        model_factory, tree_path, accepted_leaves, index, rid):
+    result = {'accepted': False, 'fallback': 'none', 'accepted_leaves': accepted_leaves}
+    rollouts = [rid] if rid is not None else analysis['pass_rollouts']
+    suffix = f'-{index}' if index else ''
+    tree = load_tree(tree_path)
+    evidence = {'task_prompt': str(task.get('prompt') or '')[:2000],
+                'diagnostic_lesson': _format_record_items([item])[:2000]}
+    for rollout in rollouts:
+        evidence[f'diagnostic_patch_{rollout}'] = analysis['diagnostic_patches'].get(rollout, '')[:4000]
+    folder = Path(folder)
+    mechanism = refine_candidate(
+        mechanism, tree=tree, config=config, evidence=evidence, model_factory=model_factory,
+        receipt_path=folder / 'skill-self-refine' / f'failure{suffix}.json',
+        accepted_leaves=accepted_leaves, verification_tier='origin_pass',
+    )
+    if mechanism is None:
+        return {**result, 'decision': 'self_refine_skipped'}
+    revise_leaf_id = None
+    if isinstance(mechanism, LeafMerge):
+        revise_leaf_id, mechanism = mechanism.leaf_id, mechanism.mechanism
+    archive = folder / 'trace2skill-failure'
+    write_json(archive / f'mechanism{suffix}.json', mechanism.to_dict())
+    try:
+        adopted = _commit_open_leaf(
+            task, mechanism, tree, config, output, accepted_leaves,
+            source='trace2skill_pass', verification_tier='origin_pass',
+            provisional=True, cross_path_verified=False,
+            extra_provenance={'origin_pass': True, 'evidence_rollouts': rollouts},
+            revise_leaf_id=revise_leaf_id,
+        )
+    except ValueError as exc:
+        return {**result, 'decision': 'origin_pass_materialize_rejected', 'reason': str(exc)}
+    if adopted is None:
+        return {**result, 'decision': 'already_present'}
+    result.update(
+        accepted=True, decision='origin_pass_leaf_merged' if revise_leaf_id else 'origin_pass_leaf_accepted',
+        version=adopted['version'], accepted_leaves=adopted['accepted_leaves'],
+        leaf={'leaf_id': adopted['leaf_id'], 'version': adopted['leaf_version'],
+              'session': 'origin-pass', 'written': True},
+    )
+    if revise_leaf_id:
+        result['leaf']['revised'] = True
+    return result
+
+
 def run_progressive_asymmetric(task, results, scores, skill, config, folder, output, *,
                                model_factory, backend_factory, supervision, prepared_evidence,
                                evolve, tree_path, accepted_leaves, pending_pool=None,
@@ -2471,7 +2653,8 @@ def run_progressive_asymmetric(task, results, scores, skill, config, folder, out
     failure_pipeline = _failure_pipeline(config)
     ledger = None
     context = None
-    if options['enabled'] and type(task_index) is int:
+    uses_expansion = failure_pipeline != 'trace2skill_pass'
+    if uses_expansion and options['enabled'] and type(task_index) is int:
         from rsi.expansion.prediction import (
             judge_predictions, seal_predictions, sealed_context, task_repo,
         )
@@ -2514,7 +2697,13 @@ def run_progressive_asymmetric(task, results, scores, skill, config, folder, out
         proposal = _run_success_evolve()
         ran_success_evolve = True
     if failure_ids:
-        if failure_pipeline == 'trace2skill_first':
+        if not uses_expansion:
+            tree_result = learn_failure_from_origin_pass(
+                task, results, skill, config, folder, output,
+                model_factory=model_factory, supervision=supervision, prepared_evidence=prepared_evidence,
+                evolve=evolve, failure_ids=failure_ids, tree_path=tree_path, accepted_leaves=accepted_leaves,
+            )
+        elif failure_pipeline == 'trace2skill_first':
             tree_result = learn_failure_trace2skill_first(
                 task, results, scores, skill, config, folder, output,
                 model_factory=model_factory, backend_factory=backend_factory,
@@ -2544,7 +2733,7 @@ def run_progressive_asymmetric(task, results, scores, skill, config, folder, out
                 tree_result = overlay
     tree_result['fallback'] = tree_result.get('fallback') or 'none'
     pool = _pool_with(pending_pool, None if tree_result.get('accepted') else tree_result.get('pending_entry'))
-    if not tree_result.get('accepted') and failure_ids:
+    if uses_expansion and not tree_result.get('accepted') and failure_ids:
         attempt = _retry_pending(
             task, results, scores, skill, config, folder, output, pool,
             model_factory=model_factory, backend_factory=backend_factory, tree_path=tree_path,
@@ -2601,18 +2790,20 @@ def run_progressive_asymmetric(task, results, scores, skill, config, folder, out
         success_out = _materialize_success_leaf(
             task, skill, config, folder, output, raw_proposal=proposal,
             success_ids=success_ids, base_tree_path=current_tree_path,
-            accepted_leaves=current_leaves, model_factory=model_factory,
+            accepted_leaves=current_leaves, model_factory=model_factory, results=results,
         )
         if success_out.get('accepted'):
             tree_result['version'] = success_out['version']
             tree_result['accepted_leaves'] = success_out['accepted_leaves']
             tree_result['success_leaf'] = success_out['leaf']
+            tree_result['leaves'] = list({leaf['leaf_id']: leaf for leaf in (
+                *tree_result.get('leaves', []), *success_out['leaves'])}.values())
             if not tree_result.get('accepted'):
                 prior = tree_result.get('decision')
                 if prior and prior != 'no_failure_evidence':
                     tree_result['failure_decision'] = prior
                 tree_result['accepted'] = True
-                tree_result['decision'] = 'success_leaf_accepted'
+                tree_result['decision'] = success_out['decision']
                 tree_result['leaf'] = success_out['leaf']
                 tree_result.pop('reason', None)
             proposal = _empty_proposal('Success experience routed to progressive tree')
@@ -2624,7 +2815,7 @@ def run_progressive_asymmetric(task, results, scores, skill, config, folder, out
     return _with_ledger(proposal, tree_result, ledger)
 
 
-_ZERO_GT_CONTRAST_PROMPT = """Extract ONE detailed, repository-grounded software engineering skill leaf for ONLINE evolution
+_ZERO_GT_CONTRAST_PROMPT = """Extract repository-grounded lessons, each a separate software engineering skill leaf for ONLINE evolution
 by contrasting high-confidence proxy-passing route(s) against proxy-failing route(s) on the SAME task.
 You have NO hidden evaluation grades; rely ONLY on the visible patches, local repository test outputs,
 and proxy judge reasoning.
@@ -2646,18 +2837,17 @@ Requirements:
 - Choose `facet` and optional `secondary_facet` from: config, api, error, validate, state, workflow, input, output, io.
 - If no genuinely transferable, well-supported lesson exists, set `"applicable": false`.
 
-Return ONLY valid JSON:
+Return an object with applicable=true and a lessons array (or applicable=false). Each lesson looks like:
 {
-  "applicable": true,
   "title": "Short imperative title with module/subsystem cue (<= 120 chars)",
-  "description": "Concrete trigger condition with relevant file/symbol cues and takeaway (<= 320 chars)",
+  "description": "Observable trigger condition with relevant file/symbol cues (<= 320 chars)",
   "content": "Detailed actionable guidance, concise code idioms, invariants, call paths, and edge cases; multi-line bullets encouraged (<= 1800 chars)",
   "anti_pattern": "Concrete pitfalls observed in failing routes and why they fail (<= 500 chars)",
   "verification": "Concrete local verification steps / exact pytest -k commands with visible test names (<= 500 chars)",
   "applicability_boundary": "When this guidance applies or does not apply within the repository (<= 320 chars)",
-  "facet": "workflow",
+  "facet": "api",
   "secondary_facet": "validate"
-}"""
+}""" + _LEAF_RULES
 
 
 def _extract_zero_gt_contrast_leaf(
@@ -2701,73 +2891,16 @@ def _extract_zero_gt_contrast_leaf(
     finally:
         usage = client.stats()
         write_json(root / 'usage.json', {'total': usage})
-    if not isinstance(answer, dict) or answer.get('applicable') is not True:
+    if not isinstance(answer, dict) or answer.get('applicable', bool(answer.get('lessons'))) is not True:
         return {'accepted': False, 'detail': 'zero_gt_contrast_not_applicable', 'usage': usage}
-    item = {
-        'title': str(answer.get('title') or '').strip(),
-        'description': str(answer.get('description') or '').strip(),
-        'content': str(answer.get('content') or '').strip(),
-        'anti_pattern': str(answer.get('anti_pattern') or '').strip(),
-        'verification': str(answer.get('verification') or answer.get('check') or '').strip(),
-        'applicability_boundary': str(answer.get('applicability_boundary') or '').strip(),
-        'facet': str(answer.get('facet') or 'workflow').strip(),
-        'secondary_facet': str(answer.get('secondary_facet') or '').strip(),
-        'type': 'proxy_contrast_memory',
-    }
-    if not item['title'] or not item['content']:
-        return {'accepted': False, 'detail': 'zero_gt_contrast_empty', 'usage': usage}
-    mechanism = _mechanism_from_success_lesson(task, item, allow_visible_test_names=True)
-    if mechanism is None:
-        return {'accepted': False, 'detail': 'zero_gt_contrast_invalid', 'usage': usage}
-    tree = load_tree(base_tree_path)
-    if any(mechanism.candidate_skill_bullet in node.operation
-           for node in tree.nodes.values() if node.kind == 'skill'):
-        return {'accepted': False, 'detail': 'zero_gt_contrast_already_materialized', 'usage': usage}
-    facet = normalize_facet(item.get('facet')) or 'workflow'
-    secondary_facet = normalize_facet(item.get('secondary_facet'))
-    evidence_rollouts = sorted(set(pass_ids) | set(fail_ids[:2]))
-    provenance = {
-        'source': 'zero_gt_proxy_contrast',
-        'verification_tier': 'proxy_contrast',
-        'ground_truth_used': False,
-        'source_task_id': str(task.get('id') or ''),
-        'evidence_rollouts': evidence_rollouts,
-        'facet': facet,
-    }
-    if secondary_facet and secondary_facet != facet:
-        provenance['secondary_facet'] = secondary_facet
-    cue = _safe_trigger_cue(item['description'], item['content'],
-                            mechanism.invariant_behavior, mechanism.candidate_skill_bullet,
-                            strip_test_names=False)
-    if cue:
-        provenance['trigger_cue'] = cue
-    calibration = {'provisional': True, 'cross_path_verified': False}
-    try:
-        adopted = materialize_open_leaf(
-            tree, tree.root, mechanism, accepted_leaves,
-            title=_plain_sentence(item['title'], 120, strip_test_names=False).strip(' :*') or 'Proxy contrast lesson',
-            summary=_plain_sentence(item['description'] or item['content'], 360, strip_test_names=False),
-            provenance=provenance, calibration=calibration,
-        )
-    except ValueError as exc:
-        return {'accepted': False, 'detail': 'zero_gt_contrast_rejected', 'error': str(exc), 'usage': usage}
-    if adopted is None:
-        return {'accepted': False, 'detail': 'zero_gt_contrast_already_materialized', 'usage': usage}
-    stored = commit_tree(output, adopted['document'], adopted['accepted_leaves'], config=config)
-    leaf = {'leaf_id': adopted['leaf_id'], 'version': adopted['version'],
-            'session': 'zero-gt-proxy-contrast', 'written': True}
-    return {
-        'accepted': True,
-        'decision': 'zero_gt_contrast_leaf_accepted',
-        'mechanism_id': mechanism.mechanism_id,
-        'leaf': leaf,
-        'version': stored['version'],
-        'accepted_leaves': stored['accepted_leaves'],
-        'evidence_rollouts': evidence_rollouts,
-        'ground_truth_used': False,
-        'fallback': 'none',
-        'usage': usage,
-    }
+    result = _publish_lessons(task, _lesson_list(answer), config, folder, output, base_tree_path,
+                              accepted_leaves, sorted(set(pass_ids) | set(fail_ids[:2])),
+                              'zero_gt_proxy_contrast', 'proxy_contrast', False)
+    result.update(usage=usage, ground_truth_used=False, fallback='none')
+    if result['accepted']:
+        result['decision'] = 'zero_gt_contrast_leaf_accepted'
+    write_json(root / 'contrast-leaves.json', result['outcomes'])
+    return result
 
 
 def run_progressive_zero_gt(
@@ -2840,6 +2973,7 @@ def run_progressive_zero_gt(
             'decision': 'zero_gt_success_leaf_accepted',
             'leaf': success_out['leaf'],
             'success_leaf': success_out['leaf'],
+            'leaves': success_out['leaves'],
             'version': success_out['version'],
             'accepted_leaves': success_out['accepted_leaves'],
             'ground_truth_used': False,

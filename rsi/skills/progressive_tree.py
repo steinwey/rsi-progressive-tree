@@ -1,6 +1,6 @@
 """Per-route skill tree. The solver opens a node; nothing is preselected.
 
-The initial prompt carries the root summary and the navigation commands.
+The initial prompt carries the root directory, route topics and navigation commands.
 `rsi-tree show`, `rsi-tree expand`, `rsi-tree back` and `rsi-tree other` are
 ordinary shell actions. This session answers them on the host so each rollout
 keeps its own position, and a leaf's premise, operation and verification enter
@@ -100,21 +100,32 @@ def settings(config):
     if not isinstance(block, dict) or set(block) - {'enabled', 'tree', 'capture_disclosure_baseline',
                                                     'disclosure_leaf_id', 'allocation', 'prediction',
                                                     'open_root_expansion', 'success_to_tree', 'routes',
-                                                    'failure_pipeline', 'max_failure_rollouts', 'synth_h0'}:
+                                                    'failure_pipeline', 'max_failure_rollouts', 'synth_h0',
+                                                    'self_refine', 'general_tree', 'semantic_maintenance',
+                                                    'route_maintenance'}:
         raise ValueError('Invalid progressive_tree configuration')
     if 'capture_disclosure_baseline' in block and type(block['capture_disclosure_baseline']) is not bool:
         raise ValueError('progressive_tree.capture_disclosure_baseline must be a boolean')
     leaf_id = block.get('disclosure_leaf_id')
     if leaf_id is not None and not isinstance(leaf_id, str):
         raise ValueError('progressive_tree.disclosure_leaf_id must be a leaf id')
-    if 'allocation' in block and block.get('allocation') not in ('shared', 'complementary', 'complementary_synth'):
-        raise ValueError('progressive_tree.allocation must be shared, complementary, or complementary_synth')
+    if 'allocation' in block and block.get('allocation') not in _ALLOCATIONS:
+        raise ValueError('Invalid progressive_tree.allocation: ' + str(block['allocation']))
+    if block.get('allocation') in ('tree_planned', 'dual_tree') and config.get('rollouts') != 5:
+        raise ValueError('Planned exploration requires exactly five rollouts')
+    if 'general_tree' in block and block.get('allocation') != 'dual_tree':
+        raise ValueError('general_tree requires dual_tree allocation')
     if 'open_root_expansion' in block and type(block.get('open_root_expansion')) is not bool:
         raise ValueError('progressive_tree.open_root_expansion must be a boolean')
+    for flag_name in ('semantic_maintenance', 'route_maintenance'):
+        if flag_name in block and type(block[flag_name]) is not bool:
+            raise ValueError(f'progressive_tree.{flag_name} must be a boolean')
     if 'success_to_tree' in block and type(block.get('success_to_tree')) is not bool:
         raise ValueError('progressive_tree.success_to_tree must be a boolean')
-    if 'failure_pipeline' in block and block.get('failure_pipeline') not in ('diverge_first', 'trace2skill_first'):
-        raise ValueError('progressive_tree.failure_pipeline must be diverge_first or trace2skill_first')
+    if 'failure_pipeline' in block and block['failure_pipeline'] not in (
+        'diverge_first', 'trace2skill_first', 'trace2skill_pass',
+    ):
+        raise ValueError('progressive_tree.failure_pipeline must be diverge_first, trace2skill_first or trace2skill_pass')
     if 'max_failure_rollouts' in block:
         cap = block.get('max_failure_rollouts')
         if cap is not None and (type(cap) is not int or cap <= 0):
@@ -141,6 +152,8 @@ def settings(config):
             raise ValueError('progressive_tree.max_failure_rollouts requires enabled: true')
         if 'synth_h0' in block:
             raise ValueError('progressive_tree.synth_h0 requires enabled: true')
+        if 'self_refine' in block:
+            raise ValueError('progressive_tree.self_refine requires enabled: true')
         return {'enabled': False}
     if config.get('skill_routing', {}).get('enabled') or config.get('repository_skill', {}).get('enabled'):
         raise ValueError('progressive_tree cannot be combined with BM25 skill routing')
@@ -157,14 +170,41 @@ def settings(config):
         stored = path.resolve().relative_to(ROOT.resolve()).as_posix()
     except ValueError:
         stored = str(path.resolve())
-    return {'enabled': True, 'tree': stored, 'allocation': block.get('allocation', 'shared'),
-            'prediction': _prediction_block(block.get('prediction')),
-            'open_root_expansion': block.get('open_root_expansion', False) is True,
-            'success_to_tree': block.get('success_to_tree', False) is True,
-            'routes': _routes_block(block.get('routes')),
-            'failure_pipeline': block.get('failure_pipeline', 'diverge_first'),
-            'max_failure_rollouts': block.get('max_failure_rollouts'),
-            'synth_h0': _synth_h0_block(block.get('synth_h0'))}
+    result = {
+        'enabled': True, 'tree': stored, 'allocation': block.get('allocation', 'shared'),
+        'prediction': _prediction_block(block.get('prediction')),
+        'open_root_expansion': block.get('open_root_expansion', False) is True,
+        'success_to_tree': block.get('success_to_tree', False) is True,
+        'routes': _routes_block(block.get('routes')),
+        'failure_pipeline': block.get('failure_pipeline', 'diverge_first'),
+        'max_failure_rollouts': block.get('max_failure_rollouts'),
+        'synth_h0': _synth_h0_block(block.get('synth_h0')),
+    }
+    for flag_name in ('semantic_maintenance', 'route_maintenance'):
+        if flag_name in block:
+            result[flag_name] = block[flag_name]
+    if result['allocation'] == 'dual_tree':
+        if (result['prediction']['enabled'] or result['open_root_expansion']
+                or result['synth_h0']['enabled'] or (config.get('expansion') or {}).get('mode', 'off') != 'off'):
+            raise ValueError('dual_tree requires prediction, expansion and synthesis to be off')
+        from rsi.skills.dual_tree import GENERAL_SEED
+        general = block.get('general_tree', GENERAL_SEED)
+        if not isinstance(general, str) or not general.strip():
+            raise ValueError('Expected general_tree path')
+        result['general_tree'] = general
+    if 'self_refine' in block:
+        from rsi.expansion.config import skill_refine_settings
+        from rsi.skills.proxy_judge import online_zero_gt_enabled
+
+        result['self_refine'] = skill_refine_settings(block['self_refine'])
+        if result['self_refine']['enabled'] and online_zero_gt_enabled(config):
+            raise ValueError('progressive_tree.self_refine requires scoring before Skill updates')
+    if result['failure_pipeline'] == 'trace2skill_pass':
+        from rsi.skills.proxy_judge import online_zero_gt_enabled
+
+        if result['prediction']['enabled'] or online_zero_gt_enabled(config):
+            raise ValueError('progressive_tree.trace2skill_pass requires formal scoring first and prediction disabled')
+    return result
 
 
 def _synth_h0_block(raw):
@@ -240,7 +280,8 @@ def _routes_block(raw):
 def route_options(config):
     """Read route compaction settings from a task config."""
     block = config.get('progressive_tree') if isinstance(config, dict) else None
-    if not isinstance(block, dict) or 'routes' not in block:
+    # Semantic placement compares unassigned leaves against the pre-task branches.
+    if not isinstance(block, dict) or block.get('route_maintenance') or 'routes' not in block:
         return {'enabled': False}
     return _routes_block(block.get('routes'))
 
@@ -288,7 +329,11 @@ def load_configured_tree(config):
     path = Path(options['tree'])
     if not path.is_absolute():
         path = ROOT / path
-    return load_tree(path)
+    tree = load_tree(path)
+    if options['allocation'] == 'dual_tree':
+        from rsi.skills.dual_tree import scoped_tree
+        return scoped_tree(tree, 'specific')
+    return tree
 
 
 def load_tree(path):
@@ -623,6 +668,65 @@ def _safe_child_cue(child):
     return ''
 
 
+_TOPIC_STOP = frozenset("""
+    the this that with when where which without from into after before then while using
+    use fix check checks guard handle handling avoid ensure instead against across through
+    should must always never only both same every each other current existing first
+    return returns value values code paths path file files tests test error errors
+    add remove change changes run verify preserve rather than direct specific behavior
+    for and not are all has have can its via one more new skill node body node_body
+    true false none python
+""".split())
+
+
+def _route_topics(tree, route):
+    """Round-robin over public labels so one verbose child cannot fill the directory."""
+    candidates = []
+    for key in route.children:
+        leaf = tree.nodes[key]
+        label = f'{leaf.title} {_safe_child_cue(leaf)}'
+        tokens = re.findall(r'(?<![\w-])[A-Za-z_][A-Za-z0-9_-]{2,}(?![\w-])', label)
+        ranked = {}
+        for token in tokens:
+            lower = token.lower()
+            if lower in _TOPIC_STOP or len(token) > 40 or not re.search('[a-zA-Z]', token):
+                continue
+            if lower.startswith(('l2-', 'l1-', 'l0-')):
+                continue
+            identifier = '_' in token.strip('_') or token.startswith('_') and not token.startswith('__')
+            module = f'.{token}.' in label or f'/{token}/' in label or f'`{token}`' in label
+            code = '_' in token or '-' in token or any(c.isupper() for c in token[1:])
+            rank = 0 if identifier else 1 if module else 2 if code else 3
+            ranked.setdefault(lower, (rank, token))
+        candidates.append([word for _, word in sorted(ranked.values(), key=lambda pair: pair[0])])
+    tags = {}
+    while len(tags) < 6:
+        before = len(tags)
+        for words in candidates:
+            word = next((w for w in words if w.lower() not in tags), None)
+            if word:
+                tags[word.lower()] = word
+            if len(tags) == 6:
+                break
+        if len(tags) == before:
+            break
+    return ', '.join(tags.values())
+
+
+def _directory_row(tree, child, *, compact=False, route_summary=False):
+    row = f'child: {child.id} | {child.title}'
+    cue = _safe_child_cue(child) if not compact or (route_summary and child.kind == 'route') else ''
+    if cue:
+        row += f' — {cue}'
+    if child.kind == 'route':
+        tags = '' if route_summary else _route_topics(tree, child)
+        count = len(child.children)
+        unit = 'leaf' if count == 1 else 'leaves'
+        suffix = f': {tags}' if tags else ''
+        row += f' [{count} {unit}{suffix}]'
+    return row
+
+
 def _primary_parent_id(tree, target_id):
     for parent in tree.nodes.values():
         if target_id in parent.children:
@@ -656,13 +760,7 @@ def render_node(tree, node_id):
                               f'query_command: {node.query_command}',
                               f'count_increased: {node.count_increased}',
                               f'count_unchanged: {node.count_unchanged}'])
-        for child_id in node.children:
-            child = tree.nodes[child_id]
-            cue = _safe_child_cue(child)
-            if cue:
-                lines.append(f'child: {child.id} | {child.title} — {cue}')
-            else:
-                lines.append(f'child: {child.id} | {child.title}')
+        lines.extend(_directory_row(tree, tree.nodes[key]) for key in node.children)
         if node.kind == 'route' and node.see_also:
             for ref_id in node.see_also:
                 ref = tree.nodes[ref_id]
@@ -673,17 +771,22 @@ def render_node(tree, node_id):
     return '\n'.join(lines) + '\n'
 
 
-def initial_context(tree):
-    """Upper summary and navigation only. Leaf text is not part of this string."""
+def initial_context(tree, *, route_summary=False):
+    """Show L0 children and route topics without opening nodes or mutating the tree."""
     root = tree.nodes[tree.root]
+    directory = '\n'.join(_directory_row(tree, tree.nodes[key], compact=True, route_summary=route_summary)
+                          for key in root.children)
+    # Older seed snapshots asked for a redundant show before the first edit.
+    summary = root.summary.replace('先运行 rsi-tree show 查看', '先查看下方目录列出的')
     return (
         '## Skill toolkit (progressive tree)\n'
         'Leaf text is not included in this initial context. Read the tree while solving. '
         'Each route keeps its own position.\n'
         f'Tree: {tree.id}\n'
-        f'Upper summary ({root.id} / {root.title}): {root.summary}\n'
+        f'Upper summary ({root.id} / {root.title}): {summary}\n'
+        f'L0 directory (direct children only; route tags are hints):\n{directory}\n'
         'Navigation is one shell command per action:\n'
-        '- rsi-tree show — read the current node. Direct children are listed as id and title only.\n'
+        '- rsi-tree show — read the current node. Children are listed by id and title, sometimes with a short cue.\n'
         '- rsi-tree expand <child-id> — open one direct child and read that node.\n'
         '- rsi-tree back — return to the parent node.\n'
         '- rsi-tree other — record an open edge outside the listed children. '
@@ -693,6 +796,8 @@ def initial_context(tree):
     )
 
 
+_ALLOCATIONS = ('shared', 'complementary', 'complementary_synth', 'tree_planned', 'dual_tree')
+_PLANNED_ROLES = ('planned_0', 'planned_1', 'planned_2', 'planned_3', 'free')
 _ROLE_ORDER = ('primary_input', 'primary_output', 'competing_sibling', 'adjacent_entry', 'open_root')
 _SYNTH_ROLE_ORDER = (
     'primary_input', 'primary_output', 'competing_sibling', 'adjacent_entry', 'cross_route_synthesizer',
@@ -723,7 +828,7 @@ def configured_allocation(config):
     if not isinstance(block, dict):
         return 'shared'
     value = block.get('allocation', 'shared')
-    if value not in ('shared', 'complementary', 'complementary_synth'):
+    if value not in _ALLOCATIONS:
         return 'shared'
     return value
 
@@ -731,6 +836,10 @@ def configured_allocation(config):
 def assigned_role(config, index):
     """Complementary roles exist only for the five routes of one training group."""
     allocation = configured_allocation(config)
+    if allocation in ('tree_planned', 'dual_tree'):
+        if config.get('rollouts') != 5 or type(index) is not int or not 0 <= index < 5:
+            raise ValueError('Planned exploration requires exactly five rollouts')
+        return _PLANNED_ROLES[index]
     if allocation not in ('complementary', 'complementary_synth') or config.get('rollouts') != 5:
         return None
     order = _SYNTH_ROLE_ORDER if allocation == 'complementary_synth' else _ROLE_ORDER
@@ -1253,14 +1362,41 @@ def synthesize_peer_h0(task, peer_results, config, *, model_factory, folder, pee
         return {'status': 'fallback', 'h0': None, 'markdown': '', 'usage': usage, 'record': record}
 
 
-def rollout_guide(tree, index, config, *, peer_digest=None, synth_h0=None):
+def rollout_guide(tree, index, config, *, peer_digest=None, synth_h0=None, tree_direction=None, general=None,
+                  preloaded=None):
     """Root summary for every route. A complementary group appends one role line (and optional H0 / peer digest)."""
-    text = initial_context(tree) + (
-        '\n开始修改仓库文件前，先运行一次 rsi-tree show 查看当前可用的检查节点与已记录经验，'
-        '仅按需展开相关子节点。注意：rsi-tree 命令必须单独占一个 bash 块运行，'
-        '不要与 cd、ls、&&、||、;、管道或重定向拼接。'
-    )
     role = assigned_role(config, index)
+    route_summary = (config.get('progressive_tree') or {}).get('route_maintenance', False)
+    if configured_allocation(config) == 'dual_tree':
+        from rsi.skills.dual_tree import dual_guide, general_for
+        guide = dual_guide(tree, general or general_for(config), index, tree_direction,
+                           route_summary=route_summary, preloaded=preloaded)
+        return guide, 'dual_tree', role
+    text = initial_context(tree, route_summary=route_summary) + (
+        '\n先查看上方 L0 目录，无需重复执行 rsi-tree show。可直接展开相关子节点，或按需查看更详细的目录。'
+        '每条 rsi-tree 命令单独占一个 bash 块，不要与 cd、ls、&&、管道或重定向拼接；回退和展开分两轮执行。\n'
+        '历史经验可能来自成功修复或失败后的纠错。根据问题症状、涉及的代码路径和预期行为判断相关性。'
+    )
+    if role != 'open_root':
+        text += (
+            '分支可能相关但摘要不足以判断时，用 rsi-tree expand <child-id> 逐层核对适用条件、操作和验证方法。'
+            '摘要已足够时可以停在当前层。'
+        )
+    text += (
+        '\n发现新的异常、关键调用路径或边界条件，或同一修复反复失败时，结合新证据重新评估目录。'
+        '按需用 rsi-tree show 回看当前节点，或用 rsi-tree back 回到上层。'
+        '用当前源码和测试验证经验；不匹配时放弃该建议，自由探索。'
+    )
+    if configured_allocation(config) == 'tree_planned':
+        # Share the tree guide, but never assign the fifth solver a plan or fallback role.
+        if role == 'free':
+            return text, 'tree_planned', role
+        if tree_direction is None:
+            direction = _ROLE_TEXT[_ROLE_ORDER[index]]
+        else:
+            from rsi.skills.tree_planner import render_direction
+            direction = render_direction(tree_direction)
+        return text + '\n' + direction, 'tree_planned', role
     if role is None:
         return text, configured_allocation(config), None
     guide = text + '\n' + _ROLE_TEXT[role] + '\n'
@@ -1327,11 +1463,22 @@ def _bounded(text):
     return text[:6000] + '\n<elided_chars>\n' + text[-6000:]
 
 
+_HARMLESS_CD_PREFIX = re.compile(r'^(?:cd\s+[A-Za-z0-9_./~-]+\s*&&\s*)+')
+_HARMLESS_TREE_SUFFIX = re.compile(r'(?:\s+2>/dev/null|\s*\|\|\s*true)+\s*$')
+_DUAL_TREE_CMD = re.compile(r'rsi-tree (specific|general) (show|back|expand [a-z][a-z0-9-]{0,63})')
+
+
+def _normalize_tree_segment(text):
+    cleaned = _HARMLESS_CD_PREFIX.sub('', text.strip()).strip()
+    cleaned = _HARMLESS_TREE_SUFFIX.sub('', cleaned).strip()
+    return cleaned
+
+
 class ProgressiveTreeSession:
     """Navigation state for one rollout folder. Sessions do not share a stack."""
 
     def __init__(self, tree, folder, baseline_provider=None, disclosure_leaf_id=None,
-                 allocation='shared', role=None):
+                 allocation='shared', role=None, general=None, preloaded=None):
         self.tree = tree
         self.folder = Path(folder)
         self.current = tree.root
@@ -1341,12 +1488,27 @@ class ProgressiveTreeSession:
         self.baseline_provider = baseline_provider
         self.disclosure_leaf_id = disclosure_leaf_id
         self.allocation = (
-            allocation if allocation in ('shared', 'complementary', 'complementary_synth') else 'shared'
+            allocation if allocation in _ALLOCATIONS else 'shared'
         )
-        self.role = role if role in _ROLE_TEXT else None
+        self.role = role if role in _ROLE_TEXT or role in _PLANNED_ROLES else None
+        self.scope = 'specific'
+        self._group_snapshot = self.snapshot
+        self.general = None
+        if general is not None:
+            self.general = ProgressiveTreeSession(general, folder, allocation=allocation, role=role)
+            self.general.scope = 'general'
+            self.general.events = self.events
+            self.general._group_snapshot = self.snapshot
+            # Initial disclosure is not a solver navigation action.
+            for session in (self, self.general):
+                branch = (preloaded or {}).get(session.scope)
+                if branch:
+                    session.current = branch[0]
+                    session.stack.append(session.current)
 
     def snapshot(self):
         return {'schema': 1, 'tree_id': self.tree.id, 'root': self.tree.root,
+                **({'general': self.general.snapshot()} if self.general is not None else {}),
                 'current': self.current, 'stack': list(self.stack),
                 'allocation': self.allocation, 'role': self.role,
                 'open_edges': [dict(item) for item in self.open_edges]}
@@ -1355,7 +1517,51 @@ class ProgressiveTreeSession:
         return _contains_rsi_tree_command(command)
 
     def execute(self, command):
-        text = command.strip()
+        raw = command.strip()
+        if self.allocation == 'dual_tree':
+            # Allow harmless `cd <dir> &&` prefix and `2>/dev/null` suffix, plus chaining up to 3 pure rsi-tree commands.
+            raw_parts = [part.strip() for part in re.split(r'\s*(?:&&|;)\s*', raw) if part.strip()]
+            tree_parts = []
+            valid_chain = bool(raw_parts)
+            for part in raw_parts:
+                if re.fullmatch(r'cd\s+[A-Za-z0-9_./~-]+', part):
+                    continue
+                cleaned = _normalize_tree_segment(part)
+                match = _DUAL_TREE_CMD.fullmatch(cleaned)
+                if not match:
+                    valid_chain = False
+                    break
+                tree_parts.append((match[1], match[2], part))
+            if valid_chain and 1 <= len(tree_parts) <= 3:
+                outputs = []
+                last_rc = 0
+                for scope, action, seg in tree_parts:
+                    target = self.general if scope == 'general' else self
+                    if target is None:
+                        return self._finish(
+                            'rejected', command,
+                            'Use rsi-tree <specific|general> show, expand <id>, or back '
+                            '(do not mix with shell commands like ls/grep, pipes, or redirects).\n',
+                            2, self.current,
+                        )
+                    res = target._navigate('rsi-tree ' + action, command if len(tree_parts) == 1 else seg)
+                    outputs.append(res['output'])
+                    last_rc = res['returncode']
+                    if last_rc != 0:
+                        break
+                if len(tree_parts) == 1:
+                    return res
+                return {'output': '\n'.join(outputs), 'returncode': last_rc}
+            return self._finish(
+                'rejected', command,
+                'Invalid rsi-tree command: run standalone `rsi-tree specific <show|expand <id>|back>` '
+                'or `rsi-tree general <show|expand <id>|back>` (do not mix with non-tree shell commands '
+                'like ls/grep, pipes, redirects, or `rsi-tree other`).\n',
+                2, self.current,
+            )
+        return self._navigate(_normalize_tree_segment(raw), command)
+
+    def _navigate(self, text, command):
         before = self.current
         if re.search(r'[\n;&|<>`$\\]', text) or not (text == 'rsi-tree' or text.startswith('rsi-tree ')):
             return self._finish(
@@ -1376,6 +1582,8 @@ class ProgressiveTreeSession:
             output = f'moved: {moved}\n' + render_node(self.tree, self.current)
             return self._finish('back', command, output, 0, before)
         if _OTHER.fullmatch(text):
+            if self.allocation == 'dual_tree':
+                return self._finish('rejected', command, 'Use show, expand or back.\n', 2, before)
             return self._other(command, before)
         match = _EXPAND.fullmatch(text)
         if not match:
@@ -1391,6 +1599,8 @@ class ProgressiveTreeSession:
             if node.see_also:
                 listing += ''.join(f'see_also: {self.tree.nodes[ref].id} | {self.tree.nodes[ref].title}\n'
                                    for ref in node.see_also)
+            if self.allocation == 'dual_tree' and len(self.stack) > 1:
+                listing += f'换枝前用 `rsi-tree {self.scope} back` 退一层。当前距根目录 {len(self.stack) - 1} 层。\n'
             return self._finish('rejected', command, f'{child_id} is not a child of {self.current}.\n' + listing,
                                 2, before)
         self.stack.append(child_id)
@@ -1425,15 +1635,21 @@ class ProgressiveTreeSession:
         self._finish('environment', command, output, result.get('returncode'), self.current)
 
     def _finish(self, kind, command, output, returncode, node_before, edge=None, via_see_also=False):
+        node = self.tree.nodes[self.current]
+        if self.allocation == 'dual_tree' and kind in ('expand', 'show', 'back') and node.kind == 'route':
+            output += (f'当前在 {self.scope} 的 L1。本层只列出子节点线索，不含叶子正文。'
+                       f'若有相关经验，用 `rsi-tree {self.scope} expand <L2-ID>` 读取完整操作与验证方法，'
+                       f'请替换为上方实际 ID。换分支用 `rsi-tree {self.scope} back`。\n')
         event = {'sequence': len(self.events) + 1, 'kind': kind, 'command': command,
                  'returncode': returncode, 'node_before': node_before, 'node_after': self.current,
                  'title': self.tree.nodes[self.current].title, 'output': _bounded(output)}
+        if self.allocation == 'dual_tree':
+            event['tree_scope'] = self.scope
         if via_see_also:
             event['via_see_also'] = True
         if edge:
             event['edge'] = edge
             self.open_edges.append({'sequence': event['sequence'], 'edge': edge, 'node': node_before})
-        node = self.tree.nodes[self.current]
         if kind == 'expand' and returncode == 0 and node.kind == 'skill':
             event['content_version'] = content_version(
                 node.premise, node.operation, node.verification, node.exclusions)
@@ -1445,7 +1661,7 @@ class ProgressiveTreeSession:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open('a', encoding='utf-8', newline='\n') as stream:
             stream.write(json.dumps(event, ensure_ascii=False) + '\n')
-        write_json(self.folder / 'tree-state.json', self.snapshot())
+        write_json(self.folder / 'tree-state.json', self._group_snapshot())
         return {'returncode': returncode, 'output': output}
 
 
@@ -1531,6 +1747,7 @@ def _back_count(events):
 
 def exploration_diversity(results, config):
     """Objective group audit. Different prompts or leaves do not count as different checks."""
+    allocation = configured_allocation(config)
     routes = []
     for result in sorted(results or [], key=lambda item: item.get('rollout')):
         events = result.get('tree_navigation') or []
@@ -1545,6 +1762,12 @@ def exploration_diversity(results, config):
             'open_edges': _route_open_edges(events),
             'back_count': _back_count(events),
         })
+        if allocation == 'dual_tree':
+            routes[-1]['preloaded_by_tree'] = result.get('preloaded_by_tree', {})
+            routes[-1]['opened_by_tree'] = {
+                scope: _opened_leaves([e for e in events if e.get('tree_scope') == scope])
+                for scope in ('specific', 'general')
+            }
     firsts = {item['first_env_command'] for item in routes if item['first_env_command']}
     sequences = {tuple(item['env_commands']) for item in routes if item['env_commands']}
     opened = {(item['leaf_id'], item['version']) for route in routes for item in route['opened_leaves']}
@@ -1564,7 +1787,6 @@ def exploration_diversity(results, config):
                 pairs.append({'rollouts': [first['rollout'], second['rollout']],
                               'roles': [first['role'], second['role']],
                               'env_commands': list(sequence)})
-    allocation = configured_allocation(config)
     audit = {
         'schema': 1,
         'allocation': allocation,
@@ -1660,8 +1882,10 @@ def candidate_texts(mechanism):
     """Premise, operation and verification carried on the candidate leaf."""
     leaf = candidate_leaf_id(mechanism.mechanism_id)
     premise = f'{mechanism.trigger_conditions.strip()} {mechanism.applicability_boundary.strip()}'.strip()
-    operation = (f'NODE_BODY {leaf}\n{mechanism.invariant_behavior.strip()}\n'
-                 f'{mechanism.candidate_skill_bullet.strip()}')
+    operation = f'NODE_BODY {leaf}\n{mechanism.invariant_behavior.strip()}'
+    # Trace2Skill bullets are a flattened copy of the rich operation for the legacy Markdown editor.
+    if mechanism.category not in ('success-trace', 'origin-pass-fallback'):
+        operation += f'\n{mechanism.candidate_skill_bullet.strip()}'
     verification = mechanism.check.strip()
     return premise, operation, verification
 
@@ -3373,9 +3597,22 @@ def _document(tree, nodes):
     return document
 
 
+def can_revise_open_leaf(tree, leaf_id, accepted):
+    """Only locally verified, run-owned leaves can be rewritten in place."""
+    node = tree.nodes.get(leaf_id)
+    return (
+        node is not None and node.kind == 'skill'
+        and node.calibration.get('provisional') is True
+        and node.calibration.get('cross_path_verified') is not True
+        and not any(p.kind == 'check' and leaf_id in p.children for p in tree.nodes.values())
+        and (accepted or {}).get(leaf_id)
+        == content_version(node.premise, node.operation, node.verification, node.exclusions)
+    )
+
+
 def materialize_open_leaf(tree, parent_id, mechanism, accepted, *, title, summary,
-                          provenance=None, calibration=None):
-    """Hang one verified mechanism directly under an L0 contract."""
+                          provenance=None, calibration=None, revise_leaf_id=None):
+    """Add a leaf under the root or version an existing provisional leaf in place."""
     premise, operation, verification = _require_mechanism(mechanism)
     parent = tree.nodes.get(parent_id)
     if parent is None or parent.level != 0 or parent.kind != 'contract':
@@ -3384,11 +3621,26 @@ def materialize_open_leaf(tree, parent_id, mechanism, accepted, *, title, summar
     summary = _text(summary, 'summary')
     provenance = {} if provenance is None else _metadata(parent_id, 'provenance', provenance)
     calibration = {} if calibration is None else _metadata(parent_id, 'calibration', calibration)
-    leaf_id = candidate_leaf_id(mechanism.mechanism_id)
-    version = content_version(premise, operation, verification)
+    leaf_id = revise_leaf_id or candidate_leaf_id(mechanism.mechanism_id)
     accepted = dict(accepted or {})
     current = tree.nodes.get(leaf_id)
-    if current is not None:
+    exclusions = ()
+    if revise_leaf_id is not None:
+        if not can_revise_open_leaf(tree, leaf_id, accepted):
+            raise ValueError('Self-Refine can only revise a current provisional open leaf')
+        exclusions = current.exclusions
+        operation = f'NODE_BODY {leaf_id}' + operation[operation.index('\n'):]
+        provenance = {
+            **provenance,
+            **{field: current.provenance[field] for field in ('facet', 'secondary_facet')
+               if field in current.provenance},
+            'self_refine_previous_version': accepted[leaf_id],
+        }
+        calibration = dict(current.calibration)
+    version = content_version(premise, operation, verification, exclusions)
+    if revise_leaf_id is not None and accepted[leaf_id] == version:
+        return None
+    if revise_leaf_id is None and current is not None:
         same = (current.kind == 'skill' and current.premise == premise and current.operation == operation
                 and current.verification == verification and not current.exclusions
                 and leaf_id in parent.children)
@@ -3400,7 +3652,8 @@ def materialize_open_leaf(tree, parent_id, mechanism, accepted, *, title, summar
         accepted[leaf_id] = version
         return {'document': document, 'leaf_id': leaf_id, 'version': version, 'accepted_leaves': accepted}
     nodes = {node_id: _mapping(node) for node_id, node in tree.nodes.items()}
-    nodes[parent_id]['children'] = list(nodes[parent_id]['children']) + [leaf_id]
+    if revise_leaf_id is None:
+        nodes[parent_id]['children'] = list(nodes[parent_id]['children']) + [leaf_id]
     nodes[leaf_id] = {
         'level': 2, 'kind': 'skill', 'title': title, 'summary': summary,
         'premise': premise, 'operation': operation, 'verification': verification,
@@ -3409,7 +3662,15 @@ def materialize_open_leaf(tree, parent_id, mechanism, accepted, *, title, summar
         nodes[leaf_id]['provenance'] = provenance
     if calibration:
         nodes[leaf_id]['calibration'] = calibration
-    _reject_exposed([nodes[parent_id]], _mechanism_secrets(mechanism))
+    if exclusions:
+        nodes[leaf_id]['exclusions'] = list(exclusions)
+    parents = [node for node in nodes.values()
+               if leaf_id in node.get('children', ()) or leaf_id in node.get('see_also', ())]
+    # A navigation route may repeat the trigger or applicability boundary verbatim.
+    # Keep the actual solution and verification private until the leaf is opened.
+    _reject_exposed([n for n in parents if n['kind'] != 'route'], _mechanism_secrets(mechanism))
+    _reject_exposed([n for n in parents if n['kind'] == 'route'],
+                    [mechanism.invariant_behavior, mechanism.candidate_skill_bullet, verification])
     document = _document(tree, nodes)
     accepted[leaf_id] = version
     return {'document': document, 'leaf_id': leaf_id, 'version': version, 'accepted_leaves': accepted}

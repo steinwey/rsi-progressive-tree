@@ -1,4 +1,4 @@
-"""Upstream report prompts with only the spreadsheet environment replaced by SWE."""
+"""SWE report prompts with optional repository-specific L2 extraction."""
 
 # Appended to the editor prompts RSI actually sends. The vendored templates stay
 # checksum-locked. Their few-shot example is a short SKILL.md append, and the
@@ -62,11 +62,34 @@ The Skill is read by the target solver agent in `/testbed`, which ONLY has bash 
 
 
 from rsi.skills.trace2skill.upstream import SOURCE
-def analysis_prompt(success):
+
+
+_SPECIFIC_LESSONS = """
+Extract separate memory items for independently useful repository mechanisms, even from one patch.
+A narrow skill for a particular function, argument, version or control path is valuable. Name the
+exact source symbol, observable trigger, corrective action and a focused check when supported.
+Keep prerequisites together. Do not generalize away distinguishing details or impose a quota.
+Write the symptom in Description and the concrete fix and verification in Content. Do not include
+private grading details, reference patches, hidden test identifiers or analyzer-only operations.
+"""
+
+
+def analysis_prompt(success, *, specific=False):
     folder = SOURCE / 'analysis'
     if success:
         base = (folder / 'success_analysis_system_llm.txt').read_text(encoding='utf-8').replace(
             'spreadsheet manipulation tasks', 'software repository tasks')
+        if specific:
+            # Keep the upstream parser's headings while using repository-level extraction rules.
+            outline = base.split('# Output Requirements', 1)[1].split('Constraints:', 1)[0]
+            item_format = base.split('Output Format (STRICT):', 1)[1]
+            base = ('Analyze this successful software-repository trajectory. Produce a lean solution '
+                    'path grounded in observed steps, then extract memory items for future changes '
+                    'in the same repository.\n' + _SPECIFIC_LESSONS + '\n# Output Requirements'
+                    + outline + 'Output Format (STRICT):' + item_format)
+            base = base.replace('<One-sentence summary of the insight>', '<Observable trigger with symbol cues>')
+            base = base.replace('<1–3 sentences describing the strategy or insight and why it was effective>',
+                                '<Concrete action, boundary and check>')
         return (base.rstrip() + '\n\n'
                 'Write all lessons strictly from the perspective of the target solver agent in `/testbed`. '
                 'Never mention Trace2Skill analysis-only tools (`read_evidence`, `read_source`, `run_probe`, '
@@ -83,6 +106,11 @@ def analysis_prompt(success):
         report = report[:a] + SOLVER_PERSPECTIVE_CONSTRAINTS + report[b:]
     else:
         report = SOLVER_PERSPECTIVE_CONSTRAINTS + report
+    if specific:
+        before, _, after = report.partition('Section 2: Failure Memory Items')
+        report = (before + 'Section 2: Failure Memory Items\n' + _SPECIFIC_LESSONS
+                  + '\n' + SOLVER_PERSPECTIVE_CONSTRAINTS + '## OUTPUT FORMAT'
+                  + after.split('## OUTPUT FORMAT', 1)[1])
     return ('Analyze the supplied failed software-repository trajectory and formal test feedback. '
             'Use the supplied read_evidence, read_source and run_probe tools to investigate. '
             'Use run_probe to apply a minimal diagnostic fix in the disposable repository, then call '

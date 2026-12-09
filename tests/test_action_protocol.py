@@ -74,7 +74,7 @@ class ActionProtocolTests(unittest.TestCase):
     def test_every_invalid_kind_is_bounded_and_never_executes(self):
         cases = [('', 'empty_response'), (command(''), 'empty_command'),
                  (command('one') + '\n' + command('two'), 'multiple_action_blocks'),
-                 ('```bash\necho bad\n</tool_call>', 'mixed_tool_protocol'),
+                 ('<tool_call>\n```bash\necho bad\n</tool_call>', 'mixed_tool_protocol'),
                  ('```bash\necho unclosed', 'missing_or_unclosed_bash_block'),
                  ((command('echo cut'), 'length'), 'output_truncated'),
                  (command('echo ok') + '\n```python\nunfinished', 'extra_unclosed_code_block')]
@@ -116,12 +116,55 @@ class ActionProtocolTests(unittest.TestCase):
             with self.subTest(limit=limit), self.assertRaises(ValueError):
                 validate_action_protocol({'action_format_max_consecutive': limit})
 
+    def test_trailing_xml_leak_recovers_deterministically_without_llm_repair(self):
+        def repair(_):
+            self.fail('Trailing XML leak after clean bash command should not call LLM repair')
+        leaked = 'THOUGHT: check repo\n\n```bash\nsubmit\n</parameter>\n<parameter=arguments>\n{"command": "submit'
+        agent, env = self.agent([leaked], action_repair=repair)
+        self.assertEqual(agent.run('task')[0], 'Submitted')
+        self.assertEqual(env.commands, ['submit'])
+        self.assertEqual(agent.repair_calls, 0)
+        self.assertEqual(agent.format_total, 0)
+        self.assertEqual(agent.budget_calls, 1)
+
+    def test_inner_fence_xml_pure_xml_tool_call_and_thought_python_snippet_recover(self):
+        def repair(_):
+            self.fail('Deterministic XML and THOUGHT-snippet cases must not invoke LLM repair')
+        # 1. </parameter> leaked INSIDE the ```bash ... ``` block (newline and inline)
+        inner_newline = "THOUGHT: edit\n```bash\npython - <<'PYEOF'\nprint(1)\nPYEOF\n</parameter>\n```"
+        inner_inline = "THOUGHT: ls\n```bash\nls -la </parameter>\n```"
+        # 2. Pure XML tool-call wrappers (<function=bash> and <invoke name="bash">)
+        xml_func = "<tool_call>\n<function=bash>\n<parameter=command>\necho from_func\n</parameter>\n</function>\n</tool_call>"
+        xml_param_bash = "<tool_call>\n<parameter=bash>\n<parameter=command>\necho from_param_bash\n</parameter>\n</function>\n</tool_call>"
+        xml_invoke = 'THOUGHT: check\n<tool_call>\n<invoke name="bash">\n<parameter=command>echo from_invoke</parameter>\n</invoke>'
+        # 3. Illustrative ```python snippet in THOUGHT: followed by sole ```bash block
+        thought_py = "THOUGHT: compare:\n```python\ndef f(): return 1\n```\nNow run:\n```bash\nsubmit\n```"
+        agent, env = self.agent([inner_newline, inner_inline, xml_func, xml_param_bash, xml_invoke, thought_py], action_repair=repair)
+        self.assertEqual(agent.run('task')[0], 'Submitted')
+        self.assertEqual(env.commands, [
+            "python - <<'PYEOF'\nprint(1)\nPYEOF",
+            'ls -la',
+            'echo from_func',
+            'echo from_param_bash',
+            'echo from_invoke',
+            'submit',
+        ])
+        self.assertEqual(agent.repair_calls, 0)
+        self.assertEqual(agent.format_total, 0)
+
+    def test_empty_xml_tool_call_still_rejected(self):
+        agent, env = self.agent(['THOUGHT: start\n\n<tool_call>\n'] * 3)
+        status, feedback = agent.run('task')
+        self.assertEqual(status, 'ActionFormatFailed')
+        self.assertIn('mixed_tool_protocol', feedback)
+        self.assertEqual(env.commands, [])
+
     def test_llm_repair_receives_error_and_fix_then_executes_unchanged_command(self):
         requests = []
         def repair(data):
             requests.append(data)
-            return {'repairable': True, 'content': command('submit'), 'reason': 'Replace trailing XML with a bash fence'}, 'stop'
-        agent, env = self.agent(['```bash\nsubmit\n</parameter>'], action_repair=repair)
+            return {'repairable': True, 'content': command('submit'), 'reason': 'Strip leading XML wrapper'}, 'stop'
+        agent, env = self.agent(['<tool_call>\n```bash\nsubmit\n</parameter>'], action_repair=repair)
         self.assertEqual(agent.run('task')[0], 'Submitted')
         self.assertEqual(env.commands, ['submit'])
         self.assertEqual(requests[0]['error_type'], 'mixed_tool_protocol')
@@ -137,7 +180,7 @@ class ActionProtocolTests(unittest.TestCase):
                    ({'repairable': True, 'content': command('submit'), 'reason': 'cut'}, 'length')]
         for reply in replies:
             with self.subTest(reply=reply):
-                agent, env = self.agent(['```bash\nsubmit\n</parameter>'] * 3, action_repair=lambda _: reply)
+                agent, env = self.agent(['<tool_call>\n```bash\nsubmit\n</parameter>'] * 3, action_repair=lambda _: reply)
                 self.assertEqual(agent.run('task')[0], 'ActionFormatFailed')
                 self.assertEqual(env.commands, [])
                 self.assertEqual(agent.repair_calls, 3)
@@ -153,7 +196,7 @@ class ActionProtocolTests(unittest.TestCase):
 
     def test_single_multicommand_script_with_heredoc_can_be_rewrapped(self):
         script = "cd /testbed && python - <<'PYEOF'\nprint('unchanged')\nPYEOF\npython -c \"print('syntax check')\""
-        agent, env = self.agent(['```bash\n' + script + '\n</parameter>\n</function>\n</tool_call>', command('submit')],
+        agent, env = self.agent(['<tool_call>\n```bash\n' + script + '\n</parameter>\n</function>\n</tool_call>', command('submit')],
             action_repair=lambda _: ({'repairable': True, 'content': command(script),
                                       'reason': 'Close outer fence only; preserve both commands'}, 'stop'))
         self.assertEqual(agent.run('task')[0], 'Submitted')
@@ -164,7 +207,7 @@ class ActionProtocolTests(unittest.TestCase):
         script = 'echo first\necho second'
         for changed in ('echo first', 'echo second\necho first', 'echo first && echo second'):
             with self.subTest(changed=changed):
-                agent, env = self.agent(['```bash\n' + script + '\n</parameter>'] * 3,
+                agent, env = self.agent(['<tool_call>\n```bash\n' + script + '\n</parameter>'] * 3,
                     action_repair=lambda _: ({'repairable': True, 'content': command(changed), 'reason': 'Rewrap'}, 'stop'))
                 self.assertEqual(agent.run('task')[0], 'ActionFormatFailed')
                 self.assertEqual(env.commands, [])
@@ -254,7 +297,7 @@ class FormatModels(Models):
         def respond(messages, **kwargs):
             if config['name'] == 'solver':
                 client.n_calls += 1
-                return {'content': '```bash\necho not executed\n</tool_call>'}
+                return {'content': '<tool_call>\n```bash\necho not executed\n</tool_call>'}
             return query(messages, **kwargs)
         client.query = respond
         return client
@@ -308,7 +351,7 @@ class ActionProtocolIntegrationTests(unittest.TestCase):
                 def respond(messages, **kwargs):
                     if config['name'] == 'solver':
                         client.n_calls += 1
-                        return {'content': '```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n</parameter>'}
+                        return {'content': '<tool_call>\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n</parameter>'}
                     if messages[0]['content'].startswith('Repair only the action protocol'):
                         import json
                         client.n_calls += 1

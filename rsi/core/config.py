@@ -107,14 +107,17 @@ def load_config(path, *, framework=None):
     validate_execution_mode(config)
     if type(config.get('step_limit')) is not int or config['step_limit'] < 0:
         raise ValueError('step_limit must be a nonnegative integer; 0 disables the step limit')
-    for key in ("command_timeout", "image_pull_timeout", "rollout_timeout", "evaluation_timeout"):
+    rt = config.get("rollout_timeout")
+    if rt is not None and (isinstance(rt, bool) or not isinstance(rt, (int, float)) or rt < 0):
+        raise ValueError("rollout_timeout must be a nonnegative number or null; 0 disables the wall-time limit")
+    for key in ("command_timeout", "image_pull_timeout", "evaluation_timeout"):
         if config[key] <= 0:
             raise ValueError(f"{key} must be positive")
     solver = config['model'].get('name')
     # These solvers keep Qwen Max for judging and skill editing.
-    solver_only = {'gpt-6-luna', 'deepseek-v4.1-flash'}
+    solver_only = {'gpt-6-luna', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017'}
     if solver not in {'qwen3.8-max', 'qwen3.8-flash', *solver_only}:
-        raise ValueError('model must use qwen3.8-max, qwen3.8-flash, gpt-6-luna or deepseek-v4.1-flash')
+        raise ValueError('model must use qwen3.8-max, qwen3.8-flash, gpt-6-luna, deepseek-v4.1-flash or deepseek-v4.1-flash-1017')
     roles = ('model', 'judge_model', 'skill_error_model', 'skill_success_model', 'skill_editor_model')
     all_same = solver in solver_only and all(model_configs(config).get(role, {}).get('name') == solver for role in roles)
     for role in roles:

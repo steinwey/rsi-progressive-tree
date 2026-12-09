@@ -19,7 +19,7 @@ from rsi.expansion.tree_learning import _retry_pending, learn_failure_on_tree
 from rsi.skills.directory import directory_schema, read_skill_directory
 from rsi.skills.progressive_tree import (
     FACETS, ProgressiveTreeSession, action_evidence, candidate_leaf_id, commit_tree, content_version,
-    grounded_mount, load_tree, materialize_open_leaf, regroup_open_leaves, render_node,
+    grounded_mount, initial_context, load_tree, materialize_open_leaf, regroup_open_leaves, render_node,
     settings as progressive_settings, validate_tree,
 )
 from test_core_baseline import test_config
@@ -256,6 +256,56 @@ class ProgressiveL1GrowthTests(unittest.TestCase):
         bad2['nodes']['l1-route-error']['see_also'] = ['l2-leaf-b']
         with self.assertRaises(ValueError):
             validate_tree(bad2)
+
+    def test_initial_directory_topics_follow_current_public_metadata_only(self):
+        doc = _infra_seed_doc()
+        nodes = doc['nodes']
+        nodes['l0-root']['children'].extend(['l1-route-error', 'l2-direct'])
+        nodes['l1-route-error'] = dict(level=1, kind='route', title='Errors', summary='RouteSummary',
+                                       body='NODE_BODY l1-route-error', children=['l2-a', 'l2-b'])
+        for key, title, cue in [
+            ('l2-a', 'Check pending_xref', 'In pkg.autodoc.mock check _MockObject and OtherThing'),
+            ('l2-b', 'Fix signature_from_str', 'Check PENDING_XREF, ValueError, alpha_key, beta_key'),
+            ('l2-direct', 'Direct title', 'DirectCue'),
+        ]:
+            nodes[key] = dict(level=2, kind='skill', title=title, summary='HiddenSummary',
+                              premise='PrivatePremise', operation=f'NODE_BODY {key}\nPrivateOperation',
+                              verification='HiddenVerification', provenance={'trigger_cue': cue})
+        tree = validate_tree(doc)
+        guide = initial_context(tree)
+        self.assertIn('child: l2-direct | Direct title\n', guide)
+        row = next(line for line in guide.splitlines() if 'child: l1-route-error' in line)
+        self.assertIn('[2 leaves: pending_xref, signature_from_str,', row)
+        self.assertEqual(row.lower().count('pending_xref'), 1)
+        self.assertLessEqual(len(row.split(', ')), 6)
+        self.assertIn(row.split('[')[1], render_node(tree, tree.root))
+        for hidden in ('PrivateOperation', 'PrivatePremise', 'HiddenVerification', 'NODE_BODY',
+                       'l2-a', 'l2-b', 'DirectCue', 'RouteSummary', 'HiddenSummary'):
+            self.assertNotIn(hidden, guide)
+        nodes['l2-b']['title'] = 'Fix replacement_name'
+        updated = initial_context(validate_tree(doc))
+        self.assertNotIn('signature_from_str', updated)
+        self.assertIn('replacement_name', updated)
+
+    def test_route_may_repeat_trigger_when_revising_an_open_leaf(self):
+        tree = load_tree(self.seed)
+        m = _make_mech('trigger')
+        prior = materialize_open_leaf(tree, tree.root, m, {}, title='Guard', summary='Guard',
+                                      calibration={'provisional': True})
+        doc, leaf = prior['document'], prior['leaf_id']
+        nodes = doc['nodes']
+        nodes[tree.root]['children'].remove(leaf)
+        nodes[tree.root]['children'].append('l1-topic-guard')
+        nodes['l1-topic-guard'] = dict(level=1, kind='route', title='Guard', children=[leaf],
+                                       summary=m.trigger_conditions, body=m.applicability_boundary)
+        updated = _make_mech('trigger', action='changed-action')
+        def revise():
+            return materialize_open_leaf(validate_tree(doc), tree.root, updated, prior['accepted_leaves'],
+                                         title='Guard', summary='Guard', revise_leaf_id=leaf)
+        self.assertEqual(revise()['leaf_id'], leaf)
+        nodes['l1-topic-guard']['body'] = updated.candidate_skill_bullet
+        with self.assertRaisesRegex(ValueError, 'exposes candidate text'):
+            revise()
 
     def test_regroup_preserves_versions_is_idempotent_caps_fanout_and_wires_see_also(self):
         tree = load_tree(self.seed)

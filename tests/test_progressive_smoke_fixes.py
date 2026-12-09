@@ -576,7 +576,8 @@ class ProgressiveSmokeFixTests(unittest.TestCase):
         guide, _allocation, role = rollout_guide(tree, 0, {'progressive_tree': {'enabled': True, 'allocation': 'shared'}})
         self.assertIsNone(role)
         self.assertIn(initial_context(tree), guide)
-        self.assertIn('开始修改仓库文件前，先运行一次 rsi-tree show 查看当前可用的检查节点与已记录经验', guide)
+        self.assertIn('先查看上方 L0 目录，无需重复执行 rsi-tree show', guide)
+        self.assertIn('L0 directory', guide)
         self.assertNotIn('NODE_BODY', guide)
         self.assertNotIn('apply-file-priority', guide)
         general = (ROOT / 'configs/agent/progressive-g4-general-fallback-b.yaml').read_text(encoding='utf-8')
@@ -692,8 +693,13 @@ class ProgressiveSmokeFixTests(unittest.TestCase):
                 return {'returncode': 0, 'output': 'ok\n'}
 
         env = TreeEnvironment(RecordingEnv(), session)
+        # Harmless cd prefix before rsi-tree is tolerated without reaching the container.
+        cd_ok = env.execute('cd /testbed && rsi-tree show')
+        self.assertEqual(cd_ok['returncode'], 0)
+        self.assertIn('node: l0-root', cd_ok['output'])
+        self.assertEqual(forwarded, [])
+
         chained = (
-            'cd /testbed && rsi-tree show',
             'ls && git log --oneline -3 && rsi-tree show 2>/dev/null || echo "no rsi-tree"',
             'cd /testbed && rsi-tree show; ls src/',
             'cd /testbed && ls && rsi-tree show 2>/dev/null | head -50',

@@ -145,6 +145,8 @@ def evolve_skill(task, results, skill, config, model_factory=Model, *, folder, s
     editor = None if skip_editor else client('skill_editor_model', root / 'editor')
     validations, contexts = {}, {}
 
+    specific = bool((config.get('progressive_tree') or {}).get('enabled'))
+
     def analyze(result):
         route = result['rollout']
         path = root / f'rollout-{route}'
@@ -168,7 +170,7 @@ def evolve_skill(task, results, skill, config, model_factory=Model, *, folder, s
             if hashlib.sha256(result['artifact'].encode()).hexdigest() != grade['artifact_sha256']:
                 raise SkillProposalRejected('Grading evidence refers to a different patch')
             if success:
-                raw = model.chat([Message('system', analysis_prompt(True)),
+                raw = model.chat([Message('system', analysis_prompt(True, specific=specific)),
                                   Message('user', json.dumps(data, ensure_ascii=False))])
             else:
                 def evaluate_diagnostic_patch():
@@ -193,7 +195,7 @@ def evolve_skill(task, results, skill, config, model_factory=Model, *, folder, s
                              [Parameter('code', 'string', 'Python code, never host code')])])
                 agent = Agent(client=model, tools=tools,
                     config=AgentConfig(max_turns=settings['analysis_max_turns'], verbose=False,
-                                       system_instructions=analysis_prompt(False)))
+                                       system_instructions=analysis_prompt(False, specific=specific)))
                 outcome = agent.run(json.dumps(data, ensure_ascii=False))
                 write_json(path / 'agent-result.json', asdict(outcome))
                 def check_outcome():
@@ -265,9 +267,10 @@ def evolve_skill(task, results, skill, config, model_factory=Model, *, folder, s
                 try:
                     records.append(future.result())
                 except Exception as exc:
-                    abort_event.set()
-                    for pending in futures:
-                        pending.cancel()
+                    if not skip_editor:
+                        abort_event.set()
+                        for pending in futures:
+                            pending.cancel()
                     route = futures[future]
                     analysis_failures.append(route)
                     write_json(root / f"rollout-{route}/analysis-error.json",
@@ -278,7 +281,7 @@ def evolve_skill(task, results, skill, config, model_factory=Model, *, folder, s
                                         'source_file': str(root / f'rollout-{route}/analysis_report.md'), 'items': []})
         records.sort(key=lambda record: record['instance_id'])
         write_json(root / 'analysis-records.json', records)
-        if analysis_failures:
+        if analysis_failures and not skip_editor:
             raise RuntimeError(f'Trace2Skill analysis failed for rollout(s) {sorted(analysis_failures)}; task not committed')
         records = filter_for_editor(records, contexts, root)
         write_json(root / 'editor-records.json', records)
@@ -286,6 +289,7 @@ def evolve_skill(task, results, skill, config, model_factory=Model, *, folder, s
         if skip_editor:
             proposal = {'changes': {}, 'reason': f'Analysis-only: {len(actionable)} actionable record(s)',
                         'evidence_rollouts': [r['rollout'] for r in analysis_results],
+                        'analysis_failures': sorted(analysis_failures),
                         'editor_records': records, 'changelog': [], 'model_changelog': [],
                         'completion': 'analysis_only', 'method': 'trace2skill',
                         'validation_scope': 'formal_pass_gate', 'effectiveness_evaluated': False}

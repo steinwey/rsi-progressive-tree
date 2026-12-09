@@ -718,18 +718,43 @@ def parse_diff_files(diff_text: str) -> list[str]:
     return files
 
 
+_LIVE_BUDGET_RE = re.compile(r'\n\n\[Live budget\][^\n]*')
+
+
 def _extract_command_and_reasoning(assistant_text: str) -> tuple[str, str]:
+    from rsi.agent.action_protocol import (
+        dsml_bash_action,
+        strip_inner_trailing_xml,
+        strip_leaked_tool_tail,
+        xml_tool_bash_action,
+    )
+
     text = str(assistant_text or '')
     match = _BASH_FENCE_RE.search(text)
-    if not match:
-        return '', text.strip()
-    command = match.group(1).strip()
-    reasoning = text[: match.start()].strip()
-    return command, reasoning
+    if match:
+        command, _ = strip_inner_trailing_xml(match.group(1).strip())
+        reasoning = text[: match.start()].strip()
+        return command, reasoning
+    tail_cmd = strip_leaked_tool_tail(text, [], [])
+    if tail_cmd is not None:
+        fence_start = re.search(r'```(?:bash|sh|shell)\r?\n', text)
+        reasoning = text[: fence_start.start()].strip() if fence_start else ''
+        return tail_cmd.strip(), reasoning
+    xml_cmd = xml_tool_bash_action(text)
+    if xml_cmd is not None:
+        tag_start = re.search(r'<(?:tool_call|function|invoke|parameter)(?:[\s=>]|$)', text)
+        reasoning = text[: tag_start.start()].strip() if tag_start else ''
+        return xml_cmd.strip(), reasoning
+    dsml = dsml_bash_action(text)
+    if dsml and dsml[0] == 'command':
+        tag_start = text.find('<\uff5cDSML\uff5c')
+        reasoning = text[:tag_start].strip() if tag_start >= 0 else ''
+        return dsml[1].strip(), reasoning
+    return '', text.strip()
 
 
 def _infer_test_status(output: str) -> str:
-    text = str(output or '')
+    text = _LIVE_BUDGET_RE.sub('', str(output or ''))
     rc_match = _RETURNCODE_RE.search(text)
     if rc_match:
         return 'passed' if int(rc_match.group(1)) == 0 else 'failed'

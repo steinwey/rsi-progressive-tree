@@ -53,6 +53,8 @@ BUG_HINT_COMMENT_RE = re.compile(
 
 DIVERGE_SYSTEM_PROMPT = """You synthesize ONE cross-path debugging practice variant inside an isolated repository container.
 Given a failure mechanism M0 (anti_pattern, excluded_files, excluded_symbols), find a DIFFERENT code path in the current <= t repository snapshot that is ALREADY covered by native repository tests.
+If prediction_context contains a current_candidate entry, try its condition change and observable signal first.
+Confirm the signal against actual source and native tests before using the hint. Fall back to the mechanism if it does not fit.
 
 Workflow:
 1. list_files / search_code / read_source to locate a different file/class/function outside excluded scope (avoid re-reading ranges already listed in Ledger);
@@ -361,7 +363,8 @@ def _assertion_key(record: dict) -> tuple:
 
 
 def _selector_hits(selector: str, nodeids: list[str]) -> list[str]:
-    return [node for node in nodeids if node == selector or node.startswith(selector + '[')]
+    prefix = selector + ('[' if '::' in selector else '::')
+    return [node for node in nodeids if node == selector or node.startswith(prefix)]
 
 
 def verification_basis(variant: dict, verify: dict) -> dict:

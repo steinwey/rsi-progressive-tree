@@ -122,6 +122,9 @@ def resume_request(output):
     from rsi.skills.progressive_tree import enabled as progressive_tree_enabled, verify_tree_chain
     if progressive_tree_enabled(config) and 'current_tree_version' in state:
         verify_tree_chain(output, tasks, completed, state)
+    if (config.get('progressive_tree') or {}).get('allocation') == 'dual_tree':
+        from rsi.skills.general_learning import verify_bank_chain
+        verify_bank_chain(output, state)
     if config['evolve'] and config.get('skill_update_method') == 'evomem':
         from rsi.frameworks.evomem import verify_evomem_chain
         verify_evomem_chain(output, tasks, completed, state)
@@ -194,6 +197,9 @@ def publish(output, state):
                resolved=sum(bool(r['success']) for r in reports) if any(r.get('phase') in ('test', 'online_eval') for r in reports) else None, current_skill_version=state['current_skill_version'])
     from rsi.skills.progressive_tree import publish_run_tree
     publish_run_tree(output, state)
+    if 'current_general_version' in state:
+        from rsi.skills.general_learning import publish_bank
+        publish_bank(output, state)
     if 'current_evomem_version' in state:
         from rsi.frameworks.evomem import publish_evomem
         publish_evomem(output, state)
@@ -282,6 +288,12 @@ def commit(output, state, report, update):
     if state.get('schema') == 6 and 'structural_migration' in state:
         from rsi.skills import structural
         next_state['structural_migration'] = structural.verify_entry(state['structural_migration'], report, update, config)
+    if 'current_general_version' in state:
+        from rsi.skills.general_learning import load_bank
+        if update.get('before_general_version') != state['current_general_version']:
+            raise ValueError('Checkpoint general tree does not match the task')
+        load_bank(output, update.get('after_general_version'))
+        next_state['current_general_version'] = update['after_general_version']
     # Single commit point: versions exist, but no pointer has changed yet.
     write_json(Path(output) / 'checkpoint.json', next_state)
     publish(output, next_state)

@@ -60,7 +60,7 @@ def installable_skill(skill, schema, staging_root):
 
 def execute_one(task, index, folder, skill, config, backend_factory=make_backend,
                 model_factory: ModelFactory = Model, *, skill_context=None, counter_factory=None,
-                runtime_skill=None, peer_digest=None, synth_h0=None):
+                runtime_skill=None, peer_digest=None, synth_h0=None, tree_direction=None):
     from minisweagent.agents.default import LimitsExceeded
     validate_action_protocol(config)
     folder.mkdir(parents=True, exist_ok=False)
@@ -76,7 +76,7 @@ def execute_one(task, index, folder, skill, config, backend_factory=make_backend
               "skill_version": skill.name, "skill_injected": False,
               "tools_hash": digest(immutable(read_skill_directory(skill, directory_schema=directory_schema(config))))}
     try:
-        tree = None
+        tree = general = None
         guide = None
         if progressive_tree_enabled(config):
             if skill_context is not None:
@@ -85,8 +85,13 @@ def execute_one(task, index, folder, skill, config, backend_factory=make_backend
                     or config.get('repository_skill', {}).get('enabled', False)):
                 raise ValueError('progressive_tree cannot be combined with BM25 skill routing')
             tree = load_configured_tree(config)
+            if (config.get('progressive_tree') or {}).get('allocation') == 'dual_tree':
+                from rsi.skills.dual_tree import general_for
+                general = general_for(config)
+                result['preloaded_by_tree'] = {'specific': [], 'general': []}
             guide, allocation_name, role_name = rollout_guide(
                 tree, index, config, peer_digest=peer_digest, synth_h0=synth_h0,
+                tree_direction=tree_direction, general=general, preloaded=result.get('preloaded_by_tree'),
             )
             if isinstance(peer_digest, str) and peer_digest.strip():
                 (folder / 'peer-digest.md').write_text(peer_digest, encoding='utf-8', newline='\n')
@@ -125,11 +130,12 @@ def execute_one(task, index, folder, skill, config, backend_factory=make_backend
         if task["benchmark"] == "terminal":
             settings["instance_template"] = ("Task: {{task}}\nWork in the current terminal environment. "
                 "When finished, run: echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT")
-        deadline = time.monotonic() + min(config["rollout_timeout"], task.get("timeout", config["rollout_timeout"]))
+        limits = [t for t in (config.get("rollout_timeout"), task.get("timeout")) if t is not None and t > 0]
+        deadline = time.monotonic() + min(limits) if limits else None
         model.deadline = deadline
         def repair_action(data):
             nonlocal action_formatter
-            if time.monotonic() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 raise RequestDeadlineExceeded('No time left for action-format repair')
             if agent.budget_calls > agent.config.step_limit > 0:
                 raise RequestDeadlineExceeded('No action budget left for format repair')
@@ -140,8 +146,22 @@ def execute_one(task, index, folder, skill, config, backend_factory=make_backend
                                     folder / 'action-repair', f'call-{model.n_calls}')
             return reply, getattr(action_formatter, 'last_finish_reason', None)
         class TimedAgent(GuardedAgent):
+            def query(self):
+                if self.config.step_limit > 0:
+                    from rsi.agent.live_budget import reminder
+                    line = reminder(
+                        self.budget_calls,
+                        self.config.step_limit,
+                        self.model.n_calls,
+                        self.repair_calls,
+                        (deadline - time.monotonic()) if deadline is not None else None,
+                    )
+                    assert self.messages[-1]["role"] == "user"
+                    self.messages[-1]["content"] += "\n\n" + line
+                return super().query()
+
             def step(self):
-                if time.monotonic() >= deadline:
+                if deadline is not None and time.monotonic() >= deadline:
                     raise LimitsExceeded("Rollout wall-time budget exhausted")
                 if 0 < self.config.step_limit <= self.budget_calls:
                     raise LimitsExceeded('Combined solver/action-repair step budget exhausted')
@@ -166,7 +186,8 @@ def execute_one(task, index, folder, skill, config, backend_factory=make_backend
             tree_session = ProgressiveTreeSession(
                 tree, folder, baseline_provider=provider,
                 disclosure_leaf_id=options.get('disclosure_leaf_id'),
-                allocation=allocation_name, role=role_name)
+                allocation=allocation_name, role=role_name, general=general,
+                preloaded=result.get('preloaded_by_tree'))
             observed = TreeEnvironment(observed, tree_session)
         env = RecordingEnvironment(observed, folder, message_index)
         from rsi.agent.pathology_session import open_pathology
