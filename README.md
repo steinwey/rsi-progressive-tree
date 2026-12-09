@@ -6,7 +6,7 @@
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-2EA44F)](LICENSE)
-[![Benchmarks](https://img.shields.io/badge/Benchmarks-SWE--Chain--Evo%20%7C%20SWE--bench%20%7C%20Harbor-6F42C1)](#unified-benchmark-harness--supported-frameworks)
+[![Benchmarks](https://img.shields.io/badge/Benchmarks-SWE--Chain--Evo%20%7C%20Flask--17%20%7C%20SWE--bench-6F42C1)](#experimental-results-flask-17)
 [![Architecture](https://img.shields.io/badge/Architecture-Dual--Tree%20Progressive%20Disclosure-D97706)](#architecture-dual-tree-progressive-disclosure)
 
 [**English**](README.md) · [**简体中文**](README_zh.md) · [**Documentation**](docs/README.md) · [**Third-Party & Upstreams**](THIRD_PARTY.md) · [**License**](LICENSE)
@@ -136,6 +136,55 @@ Driven by [general_learning.py](rsi/skills/general_learning.py) independently fr
 - **Bounded Best-of-5 Proxy Selection** ([runner.py](rsi/agent/runner.py)): In 5-rollout Dual-Tree runs, applies the bounded Proxy Judge to select a candidate rollout from visible diffs and local checks (diagnostic in training; submission selector in evaluation), keeping all-route CI supervision independent.
 - **Spec-Driven Obsolescence Triage** ([spec_obsolescence.py](rsi/benchmarks/spec_obsolescence.py)): Fail-closed, read-only, disk-cached triage gate for version-upgrade public CI (where only the previous release's test suite is available). Never edits `tests/`, invokes zero LLM calls on clean passes / fatal crashes / excessive failures (`> max_candidates`), and waives a failing old test as `obsolete_by_spec` **only** when backed by a verbatim/grounded quote (`>= 15` chars) from the public upgrade specification; all other failures fail closed as `true_regression`.
 - **Single Atomic Checkpoint Commit** ([checkpoints.py](rsi/experiment/checkpoints.py)): Advances `checkpoint.json` atomically across `current_tree_version` (Specific YAML), `current_general_version` (General JSON), and task reports, verifying full cryptographic hash chains on `--resume`.
+
+---
+
+## Experimental Results (Flask-17)
+
+We evaluate all methods on **Flask-17** (`pallets/flask`, 17 sequential release upgrades from `2.0.1` to `2.3.3`, 152 target assertions total) under an aligned runtime harness: `qwen3.8-flash` solver + `qwen3.8-max` planner / proxy judge / updater, `step_limit = 150`, per-turn `[Live budget]` reminders, and v2 deterministic bash/XML action-protocol cleaning.
+
+- **Chain (Micro) F1**: Aggregated TP / FP / FN across all 17 sequential releases.
+- **Macro F1**: Unweighted average of per-release F1 across the 17 milestones.
+- For 5-rollout methods, we report **Mean@5** (average across all 5 trajectories), **Best-of-5** (proxy-judge selected submission), and **Oracle@5** (best trajectory upper bound per milestone).
+
+| Method | Rollouts / Temp | Mean@5 Chain F1 | Mean@5 Macro F1 | Best-of-5 Chain F1 *(P / R)* | Best-of-5 Macro F1 | Oracle@5 Chain F1 | Oracle@5 Macro F1 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **EvoMem v2** (`aligned-evomem-v2`) | 1 / `T = 0.0` | — | — | **44.55%** *(90.0% / 29.6%)* | **27.18%** | — | — |
+| **MaTTS v2** (`04-matts-v2`, Flat RAG) | 5 / `T = 0.7` | 31.90% | 22.18% | 39.79%\* *(97.4% / 25.0%)* | 24.86%\* | 44.67% | 29.92% |
+| **RSI-PT Dual-Tree** (`03-dual`) | 5 / `T = 0.7` | 35.42% | 23.42% | 37.62%\* *(76.0% / 25.0%)* | 24.34%\* | 45.77% | 30.99% |
+| **RSI-PT Dual-Tree + L1 Preload** (`03-dual-l1-t02-no-wall`) | 5 / `T = 0.2` | 34.35% *(35.49%†)* | 24.25% *(24.38%†)* | 38.74% *(94.9% / 24.3%)* | 25.31% | **49.76%** *(43.65%†)* | **32.99%** *(30.84%†)* |
+
+<sub>\* Selector variants on identical 5-rollout pools: `04-matts-v2` online proxy selector achieves `39.79%` Chain F1 / `24.86%` Macro F1 (`38.09%` / `24.08%` under updated selector); `03-dual` (`T = 0.7`) achieves `37.18%` / `24.15%` online (`37.62%` / `24.34%` under updated selector).<br>† Re-running the 6 wall-time-truncated rollouts (`flask-04-2.1.0` r0/r2/r3/r4, `flask-08-2.2.0` r3/r4) without wall-time cap (`-filled`) lifts Mean@5 to `35.49%` Chain F1 (Precision `73.4%`) / `24.38%` Macro F1 while keeping Best-of-5 at `38.74%` / `25.31%`.<br>‡ Single-rollout deterministic Dual-Tree (`03-dual-l1-single-t00`, 1 rollout, `T = 0.0`) is currently running (preliminary `3/17` releases: `66.67%` Chain F1, `100.0%` Precision, `50.0%` Recall).</sub>
+
+**Key Observations:**
+1. **Higher Per-Rollout Quality & Exploration Ceiling**: Among 5-way parallel methods, Dual-Tree beats flat-RAG `MaTTS v2` by **+3.52 pp** (`T = 0.7`) to **+3.59 pp** (`T = 0.2` filled) on Mean@5 Chain F1 (`35.42%` / `35.49%` vs. `31.90%`) and **+2.20 pp** on Mean@5 Macro F1 (`24.38%` vs. `22.18%`). On Oracle@5 upper bound, Dual-Tree + L1 Preload reaches **`49.76%` Chain F1 / `32.99%` Macro F1** (`+5.09 pp` / `+3.07 pp` over `MaTTS v2`).
+2. **L1 Preloading + Lower Temperature Sharpens Precision**: Moving Dual-Tree from `T = 0.7` to `T = 0.2` with `L1` branch preloading raises Best-of-5 Precision from `76.0%` to **`94.9%`** and improves Best-of-5 Macro F1 to **`25.31%`** (surpassing both `03-dual T = 0.7` and `MaTTS v2`).
+3. **Proxy-Selection Gap vs. Deterministic Single-Rollout (`EvoMem v2`)**: Single-rollout `T = 0.0` `EvoMem v2` reaches `44.55%` Chain F1 / `27.18%` Macro F1, showing that closing the **~11 pp** gap between Best-of-5 (`38.74%`) and Oracle@5 (`49.76%`)—alongside completing the deterministic `T = 0.0` Dual-Tree run—is the primary remaining lever on long multi-release chains.
+
+<details>
+<summary><b>Per-Release Flask-17 Breakdown (17 Milestones: <code>2.0.1</code> → <code>2.3.3</code>)</b></summary>
+
+| # | Release | EvoMem v2 (`1 / T=0.0`) | MaTTS v2 (`sel / mean / best`) | Dual-Tree `T=0.7` (`sel / mean / best`) | Dual-Tree + L1 `T=0.2` (`sel / mean / best`) |
+|---:|---|---:|---:|---:|---:|
+| 01 | `2.0.1` | 0.6250 | 0.7059 / 0.6569 / 0.7059 | 0.7059 / 0.6635 / 0.7059 | 0.7059 / 0.5599 / 0.7059 |
+| 02 | `2.0.2` | 0.7059 | 0.7778 / 0.6792 / 0.7778 | 0.7059 / 0.5939 / 0.7059 | 0.7778 / 0.7203 / 0.7778 |
+| 03 | `2.0.3` | 0.0000 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000 |
+| 04 | `2.1.0` | 0.2000 | 0.2069 / 0.1657 / 0.2667 | 0.0741 / 0.2043 / 0.2667 | 0.2069 / 0.1980 / 0.6316 |
+| 05 | `2.1.1` | 0.0000 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000 |
+| 06 | `2.1.2` | 0.3333 | 0.3333 / 0.3333 / 0.3333 | 0.3333 / 0.2666 / 0.3333 | 0.3333 / 0.2666 / 0.3333 |
+| 07 | `2.1.3` | 0.0000 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0889 / 0.4444 | 0.0000 / 0.1000 / 0.5000 |
+| 08 | `2.2.0` | 0.7018 | 0.5532 / 0.3082 / 0.5532 | 0.5172 / 0.4340 / 0.6154 | 0.5106 / 0.4096 / 0.5106 |
+| 09 | `2.2.1` | 0.0000 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000 |
+| 10 | `2.2.2` | 0.0000 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000 |
+| 11 | `2.2.3` | 0.0000 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000 |
+| 12 | `2.2.4` | 0.3333 | 0.0000 / 0.2000 / 0.3333 | 0.3333 / 0.2000 / 0.3333 | 0.3333 / 0.2666 / 0.3333 |
+| 13 | `2.2.5` | 0.5000 | 0.5000 / 0.5000 / 0.5000 | 0.2857 / 0.3286 / 0.5000 | 0.2857 / 0.4143 / 0.5000 |
+| 14 | `2.3.0` | 0.5714 | 0.5000 / 0.4406 / 0.7143 | 0.5000 / 0.5847 / 0.7143 | 0.5000 / 0.5707 / 0.6667 |
+| 15 | `2.3.1` | 0.0000 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000 |
+| 16 | `2.3.2` | 0.3636 | 0.3636 / 0.3158 / 0.6154 | 0.3636 / 0.3309 / 0.3636 | 0.3636 / 0.3309 / 0.3636 |
+| 17 | `2.3.3` | 0.2857 | 0.2857 / 0.1714 / 0.2857 | 0.2857 / 0.2857 / 0.2857 | 0.2857 / 0.2857 / 0.2857 |
+
+</details>
 
 ---
 
